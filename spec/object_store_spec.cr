@@ -2,6 +2,51 @@ require "./spec_helper"
 require "http/server"
 require "file_utils"
 
+private class CountingObjectStore
+  include Querious::IOStore::ObjectStore
+
+  getter inner : Querious::IOStore::MemoryObjectStore
+  getter get_calls : Int32 = 0
+  getter get_range_calls : Int32 = 0
+  getter head_size_calls : Int32 = 0
+  getter requested_ranges : Array({Int64, Int64}) = [] of {Int64, Int64}
+
+  def initialize(@inner : Querious::IOStore::MemoryObjectStore = Querious::IOStore::MemoryObjectStore.new)
+  end
+
+  def get(path : String) : Bytes
+    @get_calls += 1
+    @inner.get(path)
+  end
+
+  def get_range(path : String, offset : Int64, length : Int64) : Bytes
+    @get_range_calls += 1
+    @requested_ranges << {offset, length}
+    @inner.get_range(path, offset, length)
+  end
+
+  def head_size(path : String) : Int64
+    @head_size_calls += 1
+    @inner.head_size(path)
+  end
+
+  def put(path : String, data : Bytes) : Nil
+    @inner.put(path, data)
+  end
+
+  def list(prefix : String = "") : Array(String)
+    @inner.list(prefix)
+  end
+
+  def exists?(path : String) : Bool
+    @inner.exists?(path)
+  end
+
+  def delete(path : String) : Nil
+    @inner.delete(path)
+  end
+end
+
 describe "ObjectStore Range & Head Operations" do
   it "supports get_range and head_size on MemoryObjectStore and LocalObjectStore" do
     with_checked_pool do |_pool|
@@ -29,14 +74,245 @@ describe "ObjectStore Range & Head Operations" do
       end
     end
   end
+
+  it "defines PreconditionFailedError as a subclass of Querious::Error and Exception" do
+    err = Querious::IOStore::PreconditionFailedError.new("already exists")
+    err.should be_a(Querious::Error)
+    err.should be_a(Exception)
+    err.message.should eq("already exists")
+  end
+end
+
+describe "MemoryObjectStore CAS & batch delete" do
+  it "supports atomic put_if_absent and delete_many" do
+    store = Querious::IOStore::InMemoryObjectStore.new
+    store.should be_a(Querious::IOStore::MemoryObjectStore)
+
+    store.put_if_absent("manifest/0001.json", "v1".to_slice).should be_true
+    store.put_if_absent("manifest/0001.json", "v2".to_slice).should be_false
+    String.new(store.get("manifest/0001.json")).should eq("v1")
+
+    store.delete("manifest/0001.json")
+    store.put_if_absent("manifest/0001.json", "v2".to_slice).should be_true
+    String.new(store.get("manifest/0001.json")).should eq("v2")
+
+    store.put("a", "1".to_slice)
+    store.put("b", "2".to_slice)
+    store.put("c", "3".to_slice)
+    store.delete_many(["a", "b", "missing"]).should eq(3)
+    store.exists?("a").should be_false
+    store.exists?("b").should be_false
+    store.exists?("c").should be_true
+  end
+
+  it "allows only one winner under concurrent put_if_absent" do
+    store = Querious::IOStore::MemoryObjectStore.new
+    ch = Channel({Int32, Bool}).new(16)
+    16.times do |i|
+      spawn do
+        won = store.put_if_absent("lease/compaction", "worker-#{i}".to_slice)
+        ch.send({i, won})
+      end
+    end
+
+    winners = [] of Int32
+    16.times do
+      i, won = ch.receive
+      winners << i if won
+    end
+
+    winners.size.should eq(1)
+    String.new(store.get("lease/compaction")).should eq("worker-#{winners[0]}")
+  end
+end
+
+describe "LocalObjectStore Durability & Atomic CAS" do
+  it "writes atomically via temp file + fsync + rename leaving no temp files" do
+    tmp_dir = File.tempname("querious_local_durable")
+    Dir.mkdir_p(tmp_dir)
+    begin
+      local = Querious::IOStore::LocalObjectStore.new(tmp_dir)
+      local.durable?.should be_true
+
+      local.put("manifests/0001.json", "first-version".to_slice)
+      String.new(local.get("manifests/0001.json")).should eq("first-version")
+
+      local.put("manifests/0001.json", "second-version".to_slice)
+      String.new(local.get("manifests/0001.json")).should eq("second-version")
+
+      # No sibling .tmp.* files left behind
+      Dir.children(File.join(tmp_dir, "manifests")).should eq(["0001.json"])
+
+      # Failed open_write cleans up temp file and preserves original target
+      expect_raises(Exception, "boom") do
+        local.open_write("manifests/0001.json") do |io|
+          io.write("partial-corrupt".to_slice)
+          raise "boom"
+        end
+      end
+      String.new(local.get("manifests/0001.json")).should eq("second-version")
+      Dir.children(File.join(tmp_dir, "manifests")).should eq(["0001.json"])
+    ensure
+      FileUtils.rm_rf(tmp_dir)
+    end
+  end
+
+  it "supports atomic put_if_absent with concurrent writers and delete_many" do
+    tmp_dir = File.tempname("querious_local_cas")
+    Dir.mkdir_p(tmp_dir)
+    begin
+      local = Querious::IOStore::LocalObjectStore.new(tmp_dir, durable: true)
+      local.put_if_absent("locks/leader", "node-a".to_slice).should be_true
+      local.put_if_absent("locks/leader", "node-b".to_slice).should be_false
+      String.new(local.get("locks/leader")).should eq("node-a")
+      Dir.children(File.join(tmp_dir, "locks")).should eq(["leader"])
+
+      # Concurrent race on a fresh path
+      ch = Channel({Int32, Bool}).new(16)
+      16.times do |i|
+        spawn do
+          won = local.put_if_absent("locks/race", "node-#{i}".to_slice)
+          ch.send({i, won})
+        end
+      end
+
+      winners = [] of Int32
+      16.times do
+        i, won = ch.receive
+        winners << i if won
+      end
+      winners.size.should eq(1)
+      String.new(local.get("locks/race")).should eq("node-#{winners[0]}")
+      Dir.children(File.join(tmp_dir, "locks")).sort!.should eq(["leader", "race"])
+
+      local.delete_many(["locks/leader", "locks/race", "locks/nonexistent"]).should eq(3)
+      local.exists?("locks/leader").should be_false
+      local.exists?("locks/race").should be_false
+    ensure
+      FileUtils.rm_rf(tmp_dir)
+    end
+  end
+end
+
+describe Querious::IOStore::RangeReadIO do
+  it "seeks to footers and reads ranges with LRU chunk caching without calling get()" do
+    backing = CountingObjectStore.new
+    # 10 KiB payload with deterministic bytes
+    payload = Bytes.new(10 * 1024) { |i| ((i * 31 + 7) & 0xFF).to_u8 }
+    # Write a Parquet-like trailing magic + footer marker
+    "PAR1".to_slice.copy_to(payload[0, 4])
+    "FOOTER_META_DATA".to_slice.copy_to(payload[payload.size - 24, 16])
+    IO::ByteFormat::LittleEndian.encode(16_i32, payload[payload.size - 8, 4])
+    "PAR1".to_slice.copy_to(payload[payload.size - 4, 4])
+
+    backing.put("table.parquet", payload)
+
+    io = Querious::IOStore::RangeReadIO.new(
+      backing,
+      "table.parquet",
+      chunk_size: 1024,
+      max_cached_chunks: 2,
+    )
+
+    backing.head_size_calls.should eq(1)
+    backing.get_calls.should eq(0)
+    io.size.should eq(10_240_i64)
+
+    # Parquet footer seek pattern: seek(-8, End) -> read len & magic -> seek(-(8 + len), End)
+    io.seek(-8, IO::Seek::End)
+    io.pos.should eq(10_232_i64)
+    footer_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+    footer_len.should eq(16)
+    magic = Bytes.new(4)
+    io.read_fully(magic)
+    String.new(magic).should eq("PAR1")
+    backing.get_range_calls.should eq(1)
+
+    # Reading the footer right before the last 8 bytes hits the same cached tail chunk!
+    io.seek(-(8 + footer_len), IO::Seek::End)
+    footer = Bytes.new(footer_len)
+    io.read_fully(footer)
+    String.new(footer).should eq("FOOTER_META_DATA")
+    backing.get_range_calls.should eq(1)
+    io.cache_hit_count.should be > 0_i64
+
+    # Cross-chunk boundary read (bytes 900..1200 spans chunk 0 and chunk 1)
+    io.seek(900, IO::Seek::Set)
+    span = Bytes.new(300)
+    io.read_fully(span)
+    span.should eq(payload[900, 300])
+    io.pos.should eq(1200_i64)
+
+    # Relative seek & read_byte
+    io.seek(-10, IO::Seek::Current)
+    io.pos.should eq(1190_i64)
+    io.read_byte.should eq(payload[1190])
+    io.pos.should eq(1191_i64)
+
+    # Rewind & skip
+    io.rewind
+    io.pos.should eq(0_i64)
+    head_magic = Bytes.new(4)
+    io.read_fully(head_magic)
+    String.new(head_magic).should eq("PAR1")
+    io.skip(10)
+    io.pos.should eq(14_i64)
+
+    # Verify LRU eviction (max_cached_chunks = 2)
+    io.cached_chunks.should eq(2)
+    fetches_before = backing.get_range_calls
+    # Touch chunk 0 (offset 0), chunk 1 (offset 1024), touch chunk 0 again (MRU), then chunk 2 (offset 2048 -> evicts chunk 1)
+    io.seek(0)
+    io.read_byte.should eq(payload[0])
+    io.seek(1024)
+    io.read_byte.should eq(payload[1024])
+    io.seek(10)
+    io.read_byte.should eq(payload[10])
+    io.seek(2048)
+    io.read_byte.should eq(payload[2048])
+    fetches_after_chunk2 = backing.get_range_calls
+    # Chunk 0 should still be cached
+    io.seek(20)
+    io.read_byte.should eq(payload[20])
+    backing.get_range_calls.should eq(fetches_after_chunk2)
+    # Chunk 1 was evicted and must be refetched
+    io.seek(1030)
+    io.read_byte.should eq(payload[1030])
+    backing.get_range_calls.should eq(fetches_after_chunk2 + 1)
+
+    # Large uncached read (> chunk_size) issues a single direct range GET
+    io.seek(4096)
+    big_buf = Bytes.new(3000)
+    fetches_before_big = backing.get_range_calls
+    io.read_fully(big_buf)
+    big_buf.should eq(payload[4096, 3000])
+    backing.get_range_calls.should eq(fetches_before_big + 1)
+
+    # EOF behavior & read-only enforcement
+    io.skip_to_end
+    io.read(Bytes.new(16)).should eq(0)
+    io.read_byte.should be_nil
+    expect_raises(IO::Error) { io.write("x".to_slice) }
+    expect_raises(ArgumentError) { io.pos = -1 }
+
+    # Never called full get()
+    backing.get_calls.should eq(0)
+
+    # Close clears cache and rejects further reads
+    io.close
+    io.closed?.should be_true
+    io.cached_chunks.should eq(0)
+    expect_raises(IO::Error) { io.read(Bytes.new(4)) }
+  end
 end
 
 describe Querious::IOStore::HttpObjectStore do
-  it "performs put, get, get_range (206 & 200 fallback), head_size, exists?, list, and delete over HTTP" do
+  it "performs put, put_if_absent, get, get_range, open_read (RangeReadIO), head_size, exists?, list, delete, and delete_many over HTTP" do
     with_checked_pool do |_pool|
       objects = {} of String => Bytes
       observed_ranges = [] of String
       observed_auth = [] of String
+      full_gets = [] of String
 
       server = HTTP::Server.new do |ctx|
         if tok = ctx.request.headers["X-Custom-Token"]?
@@ -47,8 +323,13 @@ describe Querious::IOStore::HttpObjectStore do
         case ctx.request.method
         when "PUT"
           body = ctx.request.body.try(&.getb_to_end) || Bytes.empty
-          objects[key] = body
-          ctx.response.status_code = 200
+          if ctx.request.headers["If-None-Match"]? == "*" && objects.has_key?(key)
+            ctx.response.status_code = 412
+            ctx.response.print("PreconditionFailed")
+          else
+            objects[key] = body
+            ctx.response.status_code = 200
+          end
         when "HEAD"
           if data = objects[key]?
             ctx.response.headers["Content-Length"] = data.size.to_s
@@ -79,6 +360,7 @@ describe Querious::IOStore::HttpObjectStore do
                 end
               end
             else
+              full_gets << key
               ctx.response.status_code = 200
               ctx.response.write(data)
             end
@@ -116,6 +398,22 @@ describe Querious::IOStore::HttpObjectStore do
         store.head_size("hello.txt").should eq(21_i64)
         String.new(store.get("hello.txt")).should eq("Hello, Querious HTTP!")
 
+        # Conditional put_if_absent
+        store.put_if_absent("cas.txt", "first".to_slice).should be_true
+        store.put_if_absent("cas.txt", "second".to_slice).should be_false
+        String.new(store.get("cas.txt")).should eq("first")
+
+        # Streaming open_read uses RangeReadIO without issuing a full GET
+        full_gets.clear
+        store.open_read("hello.txt") do |io|
+          io.should be_a(Querious::IOStore::RangeReadIO)
+          io.seek(-5, IO::Seek::End)
+          buf = Bytes.new(5)
+          io.read_fully(buf)
+          String.new(buf).should eq("HTTP!")
+        end
+        full_gets.should be_empty
+
         # Range read with 206 Partial Content
         partial = store.get_range("hello.txt", 7_i64, 8_i64)
         String.new(partial).should eq("Querious")
@@ -127,10 +425,12 @@ describe Querious::IOStore::HttpObjectStore do
         String.new(fallback).should eq("DEFG")
 
         # Listing and deletion
-        store.list.should eq(["hello.txt", "no-range.bin"])
+        store.list.should eq(["cas.txt", "hello.txt", "no-range.bin"])
         store.list("hello").should eq(["hello.txt"])
         store.delete("hello.txt")
         store.exists?("hello.txt").should be_false
+        store.delete_many(["cas.txt", "no-range.bin"]).should eq(2)
+        store.list.should be_empty
 
         observed_auth.should_not be_empty
         observed_auth.all? { |t| t == "tok-42" }.should be_true

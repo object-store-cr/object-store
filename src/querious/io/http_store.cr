@@ -2,6 +2,7 @@ require "http/client"
 require "json"
 require "uri"
 require "./object_store"
+require "./range_read_io"
 
 module Querious
   module IOStore
@@ -73,6 +74,10 @@ module Querious
         end
       end
 
+      def open_read_io(path : String) : IO
+        RangeReadIO.new(self, path)
+      end
+
       def put(path : String, data : Bytes) : Nil
         url = build_url(path)
         headers = build_headers
@@ -81,6 +86,17 @@ module Querious
         unless resp.success?
           raise Error.new("HttpObjectStore PUT #{url} failed (#{resp.status_code}): #{resp.body}")
         end
+      end
+
+      def put_if_absent(path : String, data : Bytes) : Bool
+        url = build_url(path)
+        headers = build_headers
+        headers["Content-Length"] = data.size.to_s
+        headers["If-None-Match"] = "*"
+        resp = HTTP::Client.put(url, headers: headers, body: data)
+        return true if resp.success?
+        return false if resp.status_code == 412 || resp.status_code == 409
+        raise Error.new("HttpObjectStore conditional PUT #{url} failed (#{resp.status_code}): #{resp.body}")
       end
 
       def exists?(path : String) : Bool

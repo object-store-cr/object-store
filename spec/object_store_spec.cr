@@ -9,6 +9,7 @@ private class CountingObjectStore
   getter get_calls : Int32 = 0
   getter get_range_calls : Int32 = 0
   getter head_size_calls : Int32 = 0
+  getter exists_calls : Int32 = 0
   getter requested_ranges : Array({Int64, Int64}) = [] of {Int64, Int64}
 
   def initialize(@inner : Querious::IOStore::MemoryObjectStore = Querious::IOStore::MemoryObjectStore.new)
@@ -39,6 +40,7 @@ private class CountingObjectStore
   end
 
   def exists?(path : String) : Bool
+    @exists_calls += 1
     @inner.exists?(path)
   end
 
@@ -438,6 +440,211 @@ describe Querious::IOStore::HttpObjectStore do
         server.close
         done.receive
       end
+    end
+  end
+end
+
+describe "ObjectStore#get_if_exists & NotFoundError" do
+  it "fetches or returns nil in a single RPC without calling exists? across stores" do
+    err = Querious::IOStore::NotFoundError.new("missing")
+    err.should be_a(Querious::Error)
+
+    # 1. Default ObjectStore#get_if_exists via CountingObjectStore (single get, zero exists?)
+    counting = CountingObjectStore.new
+    counting.get_if_exists("absent.bin").should be_nil
+    counting.get_calls.should eq(1)
+    counting.exists_calls.should eq(0)
+
+    counting.put("present.bin", "payload".to_slice)
+    String.new(counting.get_if_exists("present.bin").not_nil!).should eq("payload")
+    counting.get_calls.should eq(2)
+    counting.exists_calls.should eq(0)
+
+    # 2. MemoryObjectStore override
+    mem = Querious::IOStore::MemoryObjectStore.new
+    mem.get_if_exists("nope").should be_nil
+    expect_raises(Querious::IOStore::NotFoundError) { mem.get("nope") }
+    mem.put("yes", "ok".to_slice)
+    String.new(mem.get_if_exists("yes").not_nil!).should eq("ok")
+
+    # 3. LocalObjectStore override
+    tmp_dir = File.tempname("querious_get_if_exists")
+    Dir.mkdir_p(tmp_dir)
+    begin
+      local = Querious::IOStore::LocalObjectStore.new(tmp_dir)
+      local.get_if_exists("missing.json").should be_nil
+      local.put("found.json", %({"ok":true}).to_slice)
+      String.new(local.get_if_exists("found.json").not_nil!).should eq(%({"ok":true}))
+    ensure
+      FileUtils.rm_rf(tmp_dir)
+    end
+
+    # 4. HttpObjectStore single-GET override (zero HEAD requests)
+    head_requests = 0
+    get_requests = 0
+    objects = {"doc.txt" => "hello-http".to_slice}
+    server = HTTP::Server.new do |ctx|
+      key = ctx.request.path.lstrip('/')
+      case ctx.request.method
+      when "HEAD"
+        head_requests += 1
+        ctx.response.status_code = objects.has_key?(key) ? 200 : 404
+      when "GET"
+        get_requests += 1
+        if data = objects[key]?
+          ctx.response.status_code = 200
+          ctx.response.write(data)
+        else
+          ctx.response.status_code = 404
+          ctx.response.print("Not Found")
+        end
+      end
+    end
+    addr = server.bind_tcp("127.0.0.1", 0)
+    done = Channel(Nil).new(1)
+    spawn do
+      begin
+        server.listen
+      rescue IO::Error
+      ensure
+        done.send(nil)
+      end
+    end
+    begin
+      http = Querious::IOStore::HttpObjectStore.new("http://127.0.0.1:#{addr.port}")
+      http.get_if_exists("missing.txt").should be_nil
+      String.new(http.get_if_exists("doc.txt").not_nil!).should eq("hello-http")
+      expect_raises(Querious::IOStore::NotFoundError) { http.get("missing.txt") }
+      head_requests.should eq(0)
+      get_requests.should eq(3)
+    ensure
+      server.close
+      done.receive
+    end
+  end
+end
+
+describe Querious::IOStore::ObjectStoreRegistry do
+  it "synchronizes concurrent register and resolve calls safely" do
+    registry = Querious::IOStore::ObjectStoreRegistry.new
+    default_store, bare_path = registry.resolve("/tmp/file.parquet")
+    default_store.should be_a(Querious::IOStore::LocalObjectStore)
+    bare_path.should eq("/tmp/file.parquet")
+
+    expect_raises(Querious::Error, /No ObjectStore registered/) do
+      registry.resolve("unknown://bucket/key")
+    end
+
+    workers = 16
+    done = Channel(Nil).new(workers)
+    {% if flag?(:execution_context) %}
+      ctx = Fiber::ExecutionContext::Parallel.new("registry-spec", maximum: 4)
+    {% end %}
+
+    workers.times do |i|
+      work = -> do
+        scheme = "custom#{i}"
+        store = Querious::IOStore::MemoryObjectStore.new
+        store.put("k", "v#{i}".to_slice)
+        registry.register(scheme, store)
+        20.times do
+          resolved_store, resolved_path = registry.resolve("#{scheme}://dir/file-#{i}.bin")
+          resolved_store.should be(store)
+          resolved_path.should eq("dir/file-#{i}.bin")
+          mem_store, mem_path = registry.resolve("mem://shared")
+          mem_store.should be_a(Querious::IOStore::MemoryObjectStore)
+          mem_path.should eq("shared")
+        end
+        done.send(nil)
+      end
+
+      {% if flag?(:execution_context) %}
+        ctx.spawn { work.call }
+      {% else %}
+        spawn { work.call }
+      {% end %}
+    end
+
+    workers.times { done.receive }
+  end
+end
+
+describe "LocalObjectStore Isolated I/O Worker Pool" do
+  it "supports full CRUD and concurrent operations with io_workers > 0" do
+    tmp_dir = File.tempname("querious_local_io_pool")
+    Dir.mkdir_p(tmp_dir)
+    local = Querious::IOStore::LocalObjectStore.new(tmp_dir, durable: true, io_workers: 2)
+    begin
+      local.io_workers.should eq(2)
+      {% if flag?(:execution_context) %}
+        local.io_pool_active?.should be_true
+      {% else %}
+        local.io_pool_active?.should be_false
+      {% end %}
+
+      local.get_if_exists("missing.bin").should be_nil
+      local.put("alpha/one.bin", "0123456789ABCDEF".to_slice)
+      local.exists?("alpha/one.bin").should be_true
+      local.head_size("alpha/one.bin").should eq(16_i64)
+      String.new(local.get("alpha/one.bin")).should eq("0123456789ABCDEF")
+      String.new(local.get_if_exists("alpha/one.bin").not_nil!).should eq("0123456789ABCDEF")
+      String.new(local.get_range("alpha/one.bin", 4_i64, 6_i64)).should eq("456789")
+
+      local.open_write("alpha/stream.bin") { |io| io.write("streamed-content".to_slice) }
+      local.open_read("alpha/stream.bin") { |io| io.gets_to_end }.should eq("streamed-content")
+
+      local.put_if_absent("alpha/cas.bin", "first".to_slice).should be_true
+      local.put_if_absent("alpha/cas.bin", "second".to_slice).should be_false
+      local.list("alpha").should eq(["cas.bin", "one.bin", "stream.bin"])
+
+      # Concurrent burst across fibers / parallel execution context
+      workers = 16
+      done = Channel(Exception?).new(workers)
+      {% if flag?(:execution_context) %}
+        ctx = Fiber::ExecutionContext::Parallel.new("local-io-spec", maximum: 4)
+      {% end %}
+
+      workers.times do |i|
+        work = -> do
+          err : Exception? = nil
+          begin
+            path = "concurrent/file-#{i}.bin"
+            payload = "worker-#{i}-payload".to_slice
+            local.put(path, payload)
+            local.get(path).should eq(payload)
+            local.get_if_exists(path).should eq(payload)
+            local.head_size(path).should eq(payload.size.to_i64)
+            String.new(local.get_range(path, 0_i64, 6_i64)).should eq("worker")
+          rescue ex
+            err = ex
+          ensure
+            done.send(err)
+          end
+        end
+
+        {% if flag?(:execution_context) %}
+          ctx.spawn { work.call }
+        {% else %}
+          spawn { work.call }
+        {% end %}
+      end
+      workers.times do
+        if err = done.receive
+          raise err
+        end
+      end
+
+      local.list("concurrent").size.should eq(workers)
+      local.delete("alpha/one.bin")
+      local.exists?("alpha/one.bin").should be_false
+      local.get_if_exists("alpha/one.bin").should be_nil
+
+      local.close
+      local.closed?.should be_true
+      local.io_pool_active?.should be_false
+    ensure
+      local.close
+      FileUtils.rm_rf(tmp_dir)
     end
   end
 end

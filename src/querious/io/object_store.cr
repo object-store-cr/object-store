@@ -9,6 +9,10 @@ module Querious
     class PreconditionFailedError < Error
     end
 
+    # Raised when a requested object does not exist in an `ObjectStore`.
+    class NotFoundError < Error
+    end
+
     # Pluggable object/file storage interface (DataFusion `object_store` equivalent).
     # Implement this module to connect S3, GCS, Azure Blob, HTTP, or custom stores.
     module ObjectStore
@@ -17,6 +21,14 @@ module Querious
       abstract def list(prefix : String = "") : Array(String)
       abstract def exists?(path : String) : Bool
       abstract def delete(path : String) : Nil
+
+      # Single-RPC conditional fetch: returns the object's bytes if it exists,
+      # or `nil` if not found (avoiding a preceding `exists?` / `HEAD` round-trip).
+      def get_if_exists(path : String) : Bytes?
+        get(path)
+      rescue NotFoundError | File::NotFoundError
+        nil
+      end
 
       # Atomic compare-and-swap write: creates the object and returns `true`
       # only if `path` does not already exist; returns `false` if it exists.
@@ -82,13 +94,17 @@ module Querious
 
       def get(path : String) : Bytes
         @mutex.synchronize do
-          @objects[path]? || raise Error.new("Object not found in MemoryObjectStore: #{path.inspect}")
+          @objects[path]? || raise NotFoundError.new("Object not found in MemoryObjectStore: #{path.inspect}")
         end
+      end
+
+      def get_if_exists(path : String) : Bytes?
+        @mutex.synchronize { @objects[path]? }
       end
 
       def get_range(path : String, offset : Int64, length : Int64) : Bytes
         @mutex.synchronize do
-          data = @objects[path]? || raise Error.new("Object not found in MemoryObjectStore: #{path.inspect}")
+          data = @objects[path]? || raise NotFoundError.new("Object not found in MemoryObjectStore: #{path.inspect}")
           return Bytes.empty if length <= 0_i64
           start = offset < 0_i64 ? 0_i64 : offset
           return Bytes.empty if start >= data.size.to_i64
@@ -101,7 +117,7 @@ module Querious
 
       def head_size(path : String) : Int64
         @mutex.synchronize do
-          data = @objects[path]? || raise Error.new("Object not found in MemoryObjectStore: #{path.inspect}")
+          data = @objects[path]? || raise NotFoundError.new("Object not found in MemoryObjectStore: #{path.inspect}")
           data.size.to_i64
         end
       end
@@ -147,14 +163,66 @@ module Querious
     alias InMemoryObjectStore = MemoryObjectStore
 
     # Local filesystem `ObjectStore` with direct streaming `File.open`,
-    # crash-safe atomic durable `put`, and atomic `put_if_absent`.
+    # crash-safe atomic durable `put`, atomic `put_if_absent`, and an optional
+    # non-blocking `Fiber::ExecutionContext::Isolated` I/O worker pool when
+    # compiled with `-Dexecution_context`.
     class LocalObjectStore
       include ObjectStore
 
+      DEFAULT_IO_QUEUE_CAPACITY = 64
+
       getter root : String
       getter? durable : Bool
+      getter io_workers : Int32
 
-      def initialize(@root : String = "", @durable : Bool = true)
+      {% if flag?(:execution_context) %}
+        @io_jobs : Channel(Proc(Nil))? = nil
+        @io_contexts : Array(Fiber::ExecutionContext::Isolated)? = nil
+      {% end %}
+      @closed = Atomic(Bool).new(false)
+
+      def initialize(
+        @root : String = "",
+        @durable : Bool = true,
+        @io_workers : Int32 = 0,
+        io_queue_capacity : Int32 = DEFAULT_IO_QUEUE_CAPACITY,
+      )
+        raise ArgumentError.new("io_workers must be non-negative, got #{@io_workers}") if @io_workers < 0
+        raise ArgumentError.new("io_queue_capacity must be positive, got #{io_queue_capacity}") if io_queue_capacity <= 0
+
+        {% if flag?(:execution_context) %}
+          if @io_workers > 0
+            jobs = Channel(Proc(Nil)).new(io_queue_capacity)
+            @io_jobs = jobs
+            contexts = Array(Fiber::ExecutionContext::Isolated).new(@io_workers) do |i|
+              Fiber::ExecutionContext::Isolated.new("querious-local-io-#{i}") do
+                while (job = jobs.receive?)
+                  job.call
+                end
+              end
+            end
+            @io_contexts = contexts
+          end
+        {% end %}
+      end
+
+      def io_pool_active? : Bool
+        {% if flag?(:execution_context) %}
+          !@io_jobs.nil? && !@closed.get
+        {% else %}
+          false
+        {% end %}
+      end
+
+      def closed? : Bool
+        @closed.get
+      end
+
+      def close : Nil
+        return if @closed.swap(true)
+        {% if flag?(:execution_context) %}
+          @io_jobs.try(&.close)
+        {% end %}
       end
 
       def resolve(path : String) : String
@@ -162,52 +230,78 @@ module Querious
       end
 
       def get(path : String) : Bytes
-        File.read(resolve(path)).to_slice
+        full = resolve(path)
+        run_io { File.read(full).to_slice }
+      end
+
+      def get_if_exists(path : String) : Bytes?
+        full = resolve(path)
+        run_io do
+          begin
+            File.read(full).to_slice
+          rescue File::NotFoundError
+            nil
+          end
+        end
       end
 
       def get_range(path : String, offset : Int64, length : Int64) : Bytes
-        full = resolve(path)
-        total = File.size(full).to_i64
         return Bytes.empty if length <= 0_i64
-        start = offset < 0_i64 ? 0_i64 : offset
-        return Bytes.empty if start >= total
-        actual_len = Math.min(length, total - start).to_i32
-        result = Bytes.new(actual_len)
-        File.open(full, "rb") do |f|
-          f.seek(start, IO::Seek::Set)
-          f.read_fully(result)
+        full = resolve(path)
+        run_io do
+          total = File.size(full).to_i64
+          start = offset < 0_i64 ? 0_i64 : offset
+          if start >= total
+            Bytes.empty
+          else
+            actual_len = Math.min(length, total - start).to_i32
+            result = Bytes.new(actual_len)
+            File.open(full, "rb") do |f|
+              f.seek(start, IO::Seek::Set)
+              f.read_fully(result)
+            end
+            result
+          end
         end
-        result
       end
 
       def head_size(path : String) : Int64
-        File.size(resolve(path)).to_i64
+        full = resolve(path)
+        run_io { File.size(full).to_i64 }
       end
 
       def open_read(path : String, &)
-        File.open(resolve(path), "rb") { |f| yield f }
+        file = open_read_io(path)
+        begin
+          yield file
+        ensure
+          file.close
+        end
       end
 
       def open_read_io(path : String) : IO
-        File.open(resolve(path), "rb")
+        full = resolve(path)
+        run_io { File.open(full, "rb") }
       end
 
       # Atomic durable write: writes to a sibling temp file, optionally calls
       # `fsync` (enabled by default), closes, and atomically renames into place.
       def put(path : String, data : Bytes) : Nil
         full = resolve(path)
-        ensure_parent_dir(full)
-        tmp = "#{full}.tmp.#{Random::Secure.hex(6)}"
-        begin
-          File.open(tmp, "wb") do |f|
-            f.write(data) unless data.empty?
-            f.flush
-            f.fsync if @durable
+        run_io do
+          ensure_parent_dir(full)
+          tmp = "#{full}.tmp.#{Random::Secure.hex(6)}"
+          begin
+            File.open(tmp, "wb") do |f|
+              f.write(data) unless data.empty?
+              f.flush
+              f.fsync if @durable
+            end
+            File.rename(tmp, full)
+          rescue ex
+            File.delete?(tmp)
+            raise ex
           end
-          File.rename(tmp, full)
-        rescue ex
-          File.delete?(tmp)
-          raise ex
         end
       end
 
@@ -218,66 +312,113 @@ module Querious
       # `O_CREAT | O_EXCL` on filesystems that do not support hard links.
       def put_if_absent(path : String, data : Bytes) : Bool
         full = resolve(path)
-        ensure_parent_dir(full)
-        tmp = "#{full}.tmp.#{Random::Secure.hex(6)}"
-        begin
-          File.open(tmp, "wb") do |f|
-            f.write(data) unless data.empty?
-            f.flush
-            f.fsync if @durable
-          end
+        run_io do
+          ensure_parent_dir(full)
+          tmp = "#{full}.tmp.#{Random::Secure.hex(6)}"
           begin
-            File.link(tmp, full)
-            true
-          rescue File::AlreadyExistsError
-            false
-          rescue ex : File::Error
-            if ex.os_error.in?(Errno::EPERM, Errno::EOPNOTSUPP)
-              put_if_absent_excl(full, data)
-            else
-              raise ex
+            File.open(tmp, "wb") do |f|
+              f.write(data) unless data.empty?
+              f.flush
+              f.fsync if @durable
             end
+            begin
+              File.link(tmp, full)
+              true
+            rescue File::AlreadyExistsError
+              false
+            rescue ex : File::Error
+              if ex.os_error.in?(Errno::EPERM, Errno::EOPNOTSUPP)
+                put_if_absent_excl(full, data)
+              else
+                raise ex
+              end
+            end
+          ensure
+            File.delete?(tmp)
           end
-        ensure
-          File.delete?(tmp)
         end
       end
 
       def open_write(path : String, &) : Nil
         full = resolve(path)
-        ensure_parent_dir(full)
         tmp = "#{full}.tmp.#{Random::Secure.hex(6)}"
+        file = run_io do
+          ensure_parent_dir(full)
+          File.open(tmp, "wb")
+        end
         begin
-          File.open(tmp, "wb") do |f|
-            yield f
-            f.flush
-            f.fsync if @durable
+          yield file
+          run_io do
+            file.flush
+            file.fsync if @durable
+            file.close
+            File.rename(tmp, full)
           end
-          File.rename(tmp, full)
         rescue ex
-          File.delete?(tmp)
+          run_io do
+            file.close unless file.closed?
+            File.delete?(tmp)
+          end
           raise ex
         end
       end
 
       def list(prefix : String = "") : Array(String)
         base = resolve(prefix)
-        return [] of String unless Dir.exists?(base)
-        Dir.children(base).sort!
+        run_io do
+          if Dir.exists?(base)
+            Dir.children(base).sort!
+          else
+            [] of String
+          end
+        end
       end
 
       def exists?(path : String) : Bool
-        File.exists?(resolve(path))
+        full = resolve(path)
+        run_io { File.exists?(full) }
       end
 
       def delete(path : String) : Nil
         full = resolve(path)
-        File.delete(full) if File.exists?(full)
+        run_io do
+          File.delete(full) if File.exists?(full)
+          nil
+        end
+      end
+
+      private def run_io(&block : -> T) : T forall T
+        {% if flag?(:execution_context) %}
+          if jobs = @io_jobs
+            raise IO::Error.new("LocalObjectStore is closed") if @closed.get
+            ch = Channel(T | Exception).new(1)
+            jobs.send(-> do
+              begin
+                ch.send(block.call)
+              rescue ex
+                ch.send(ex)
+              end
+            end)
+            res = ch.receive
+            raise res if res.is_a?(Exception)
+            return res
+          end
+        {% end %}
+        block.call
       end
 
       private def ensure_parent_dir(full : String) : Nil
         dir = File.dirname(full)
-        Dir.mkdir_p(dir) unless dir.empty? || Dir.exists?(dir)
+        return if dir.empty? || Dir.exists?(dir)
+        5.times do
+          begin
+            Dir.mkdir_p(dir)
+            return
+          rescue File::AlreadyExistsError
+            return if Dir.exists?(dir)
+          end
+        end
+        Dir.mkdir_p(dir) unless Dir.exists?(dir)
       end
 
       private def put_if_absent_excl(full : String, data : Bytes) : Bool
@@ -303,8 +444,10 @@ module Querious
       end
     end
 
-    # Routes URI schemes (`file://`, `mem://`, custom `s3://`, etc.) to `ObjectStore`s.
+    # Thread-safe URI scheme router (`file://`, `mem://`, custom `s3://`, etc.)
+    # mapping schemes to `ObjectStore` instances.
     class ObjectStoreRegistry
+      @mutex = Mutex.new
       @stores = {} of String => ObjectStore
 
       def initialize
@@ -313,17 +456,21 @@ module Querious
       end
 
       def register(scheme : String, store : ObjectStore) : Nil
-        @stores[scheme.downcase] = store
+        @mutex.synchronize do
+          @stores[scheme.downcase] = store
+        end
       end
 
       def resolve(uri : String) : {ObjectStore, String}
         if idx = uri.index("://")
           scheme = uri[0...idx].downcase
           path = uri[(idx + 3)..]
-          store = @stores[scheme]? || raise Error.new("No ObjectStore registered for scheme #{scheme.inspect}")
+          store = @mutex.synchronize { @stores[scheme]? }
+          store ||= raise Error.new("No ObjectStore registered for scheme #{scheme.inspect}")
           {store, path}
         else
-          {@stores["file"], uri}
+          store = @mutex.synchronize { @stores["file"] }
+          {store, uri}
         end
       end
     end

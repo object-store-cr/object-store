@@ -26,9 +26,27 @@ module Querious
         HTTP::Client.get(url, headers: build_headers) do |resp|
           unless resp.success?
             body = resp.body_io.gets_to_end
+            if resp.status_code == 404
+              raise NotFoundError.new("HttpObjectStore GET #{url} failed (404): #{body}")
+            end
             raise Error.new("HttpObjectStore GET #{url} failed (#{resp.status_code}): #{body}")
           end
           resp.body_io.getb_to_end
+        end
+      end
+
+      def get_if_exists(path : String) : Bytes?
+        url = build_url(path)
+        HTTP::Client.get(url, headers: build_headers) do |resp|
+          if resp.status_code == 404
+            resp.body_io.gets_to_end
+            nil
+          elsif resp.success?
+            resp.body_io.getb_to_end
+          else
+            body = resp.body_io.gets_to_end
+            raise Error.new("HttpObjectStore GET #{url} failed (#{resp.status_code}): #{body}")
+          end
         end
       end
 

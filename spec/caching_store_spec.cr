@@ -419,4 +419,259 @@ describe Querious::IOStore::CachingObjectStore do
       FileUtils.rm_rf(disk_dir)
     end
   end
+
+  it "bypasses caching completely for _leases/, .tombstone, zero-TTL control paths, and custom never_cache_matcher" do
+    disk_dir = File.tempname("querious_cache_linear")
+    begin
+      backing = CacheCountingStore.new
+      backing.put("_leases/compactor", "holder-1".to_slice)
+      backing.put("tbl/seg-1.tombstone", "del-v1".to_slice)
+      backing.put("tbl/_manifest/latest.json", %({"v":1}).to_slice)
+      backing.put("tbl/stream/watermark", "100".to_slice)
+      backing.put("custom/live.json", "live-1".to_slice)
+
+      # 1. Default linearizable bypass even with positive metadata_ttl
+      cache = Querious::IOStore::CachingObjectStore.new(
+        backing,
+        metadata_ttl: 5.seconds,
+        disk_cache_dir: disk_dir,
+        max_disk_bytes: 1_i64 * 1024 * 1024,
+      )
+      String.new(cache.get("_leases/compactor")).should eq("holder-1")
+      String.new(cache.get("tbl/seg-1.tombstone")).should eq("del-v1")
+      cache.head_size("_leases/compactor").should eq(8_i64)
+      cache.head_size("tbl/seg-1.tombstone").should eq(6_i64)
+
+      # Out-of-band mutations on backing are IMMEDIATELY visible (linearizable!)
+      backing.put("_leases/compactor", "holder-2-longer".to_slice)
+      backing.put("tbl/seg-1.tombstone", "del-v2-extra".to_slice)
+      String.new(cache.get("_leases/compactor")).should eq("holder-2-longer")
+      String.new(cache.get_if_exists("_leases/compactor").not_nil!).should eq("holder-2-longer")
+      String.new(cache.get_range("_leases/compactor", 0_i64, 8_i64)).should eq("holder-2")
+      cache.head_size("_leases/compactor").should eq(15_i64)
+      String.new(cache.get("tbl/seg-1.tombstone")).should eq("del-v2-extra")
+      cache.head_size("tbl/seg-1.tombstone").should eq(12_i64)
+      cache.disk_used_bytes.should eq(0_i64)
+      cache.memory_used_bytes.should eq(0_i64)
+
+      # 2. metadata_ttl == Time::Span::ZERO bypasses latest.json and /watermark completely
+      zero_ttl_cache = Querious::IOStore::CachingObjectStore.new(
+        backing,
+        metadata_ttl: Time::Span::ZERO,
+        disk_cache_dir: disk_dir,
+        max_disk_bytes: 1_i64 * 1024 * 1024,
+      )
+      String.new(zero_ttl_cache.get("tbl/_manifest/latest.json")).should eq(%({"v":1}))
+      String.new(zero_ttl_cache.get("tbl/stream/watermark")).should eq("100")
+      backing.put("tbl/_manifest/latest.json", %({"v":2}).to_slice)
+      backing.put("tbl/stream/watermark", "200".to_slice)
+      String.new(zero_ttl_cache.get("tbl/_manifest/latest.json")).should eq(%({"v":2}))
+      String.new(zero_ttl_cache.get("tbl/stream/watermark")).should eq("200")
+      zero_ttl_cache.memory_used_bytes.should eq(0_i64)
+      zero_ttl_cache.disk_used_bytes.should eq(0_i64)
+
+      # 3. Custom never_cache_matcher
+      custom_cache = Querious::IOStore::CachingObjectStore.new(
+        backing,
+        metadata_ttl: 10.seconds,
+        never_cache_matcher: ->(p : String) { p.starts_with?("custom/") },
+      )
+      String.new(custom_cache.get("custom/live.json")).should eq("live-1")
+      backing.put("custom/live.json", "live-2".to_slice)
+      String.new(custom_cache.get("custom/live.json")).should eq("live-2")
+      custom_cache.memory_used_bytes.should eq(0_i64)
+    ensure
+      FileUtils.rm_rf(disk_dir)
+    end
+  end
+
+  it "prevents write_disk vs invalidate/clear race via @mutation_epoch and handles huge Int64 get_range lengths" do
+    disk_dir = File.tempname("querious_cache_epoch")
+    begin
+      backing = CacheCountingStore.new
+      backing.put("obj/race.bin", "stale-v1-bytes".to_slice)
+      backing.put("obj/large_len.bin", "0123456789ABCDEF".to_slice)
+
+      # Hook backing store that invalidates the cache mid-read (simulating concurrent put/invalidate/clear)
+      hook_cache : Querious::IOStore::CachingObjectStore? = nil
+      invalidate_on_first = true
+      racy_backing = RacyBackingStore.new(backing) do |path|
+        if invalidate_on_first && path == "obj/race.bin"
+          invalidate_on_first = false
+          backing.put("obj/race.bin", "fresh-v2-bytes".to_slice)
+          hook_cache.not_nil!.invalidate("obj/race.bin")
+        end
+      end
+
+      cache = Querious::IOStore::CachingObjectStore.new(
+        racy_backing,
+        block_size: 8,
+        max_memory_bytes: 64_i64 * 1024,
+        max_object_cache_bytes: 4096_i64,
+        disk_cache_dir: disk_dir,
+        max_disk_bytes: 64_i64 * 1024,
+      )
+      hook_cache = cache
+
+      # First get reads stale v1 while concurrent invalidate bumps @mutation_epoch:
+      # stale v1 must NOT be registered in RAM or disk cache!
+      String.new(cache.get("obj/race.bin")).should eq("stale-v1-bytes")
+      cache.memory_used_bytes.should eq(0_i64)
+      cache.disk_used_bytes.should eq(0_i64)
+      Dir.glob(File.join(disk_dir, "**", "*")).any?(&.includes?(".tmp.")).should be_false
+
+      # Subsequent read fetches fresh v2 cleanly
+      String.new(cache.get("obj/race.bin")).should eq("fresh-v2-bytes")
+      cache.disk_used_bytes.should eq(14_i64)
+
+      # get_range with Int64::MAX and > Int32::MAX lengths never overflows
+      String.new(cache.get_range("obj/large_len.bin", 0_i64, Int64::MAX)).should eq("0123456789ABCDEF")
+      String.new(cache.get_range("obj/large_len.bin", 10_i64, Int64::MAX)).should eq("ABCDEF")
+      String.new(cache.get_range("obj/large_len.bin", 2_i64, Int32::MAX.to_i64 + 5000_i64)).should eq("23456789ABCDEF")
+
+      # Also test whole-object cached fast path with Int64::MAX length
+      String.new(cache.get("obj/large_len.bin")).should eq("0123456789ABCDEF")
+      String.new(cache.get_range("obj/large_len.bin", 12_i64, Int64::MAX)).should eq("CDEF")
+    ensure
+      FileUtils.rm_rf(disk_dir)
+    end
+  end
+
+  it "deduplicates concurrent block misses with single-flight fetch and propagates errors to waiters" do
+    backing = CacheCountingStore.new
+    payload = Bytes.new(2048) { |i| ((i * 13 + 7) & 0xFF).to_u8 }
+    backing.put("hot/block.parquet", payload)
+
+    slow_backing = SlowBlockStore.new(backing, delay: 30.milliseconds)
+    cache = Querious::IOStore::CachingObjectStore.new(
+      slow_backing,
+      block_size: 1024,
+      max_memory_bytes: 64_i64 * 1024,
+    )
+
+    workers = 12
+    results = Channel(Bytes | Exception).new(workers)
+    {% if flag?(:execution_context) %}
+      ctx = Fiber::ExecutionContext::Parallel.new("singleflight-spec", maximum: 4)
+    {% end %}
+
+    workers.times do
+      work = -> do
+        begin
+          results.send(cache.get_range("hot/block.parquet", 100_i64, 500_i64))
+        rescue ex
+          results.send(ex)
+        end
+      end
+      {% if flag?(:execution_context) %}
+        ctx.spawn { work.call }
+      {% else %}
+        spawn { work.call }
+      {% end %}
+    end
+
+    workers.times do
+      res = results.receive
+      raise res if res.is_a?(Exception)
+      res.should eq(payload[100, 500])
+    end
+
+    # All 12 concurrent readers collapsed into EXACTLY 1 backing range fetch!
+    backing.get_range_calls.should eq(1)
+
+    # Error propagation wakes every single-flight waiter cleanly (no hang)
+    err_ch = Channel(Exception?).new(4)
+    4.times do
+      spawn do
+        begin
+          cache.get_range("missing/block.parquet", 0_i64, 100_i64)
+          err_ch.send(nil)
+        rescue ex
+          err_ch.send(ex)
+        end
+      end
+    end
+    4.times do
+      err = err_ch.receive
+      err.should_not be_nil
+      err.should be_a(Querious::IOStore::NotFoundError)
+    end
+  end
+end
+
+private class RacyBackingStore
+  include Querious::IOStore::ObjectStore
+
+  def initialize(@inner : CacheCountingStore, &@on_get : String -> Nil)
+  end
+
+  def get(path : String) : Bytes
+    data = @inner.get(path)
+    @on_get.call(path)
+    data
+  end
+
+  def get_if_exists(path : String) : Bytes?
+    @inner.get_if_exists(path)
+  end
+
+  def get_range(path : String, offset : Int64, length : Int64) : Bytes
+    @inner.get_range(path, offset, length)
+  end
+
+  def head_size(path : String) : Int64
+    @inner.head_size(path)
+  end
+
+  def put(path : String, data : Bytes) : Nil
+    @inner.put(path, data)
+  end
+
+  def list(prefix : String = "") : Array(String)
+    @inner.list(prefix)
+  end
+
+  def exists?(path : String) : Bool
+    @inner.exists?(path)
+  end
+
+  def delete(path : String) : Nil
+    @inner.delete(path)
+  end
+end
+
+private class SlowBlockStore
+  include Querious::IOStore::ObjectStore
+
+  def initialize(@inner : CacheCountingStore, @delay : Time::Span)
+  end
+
+  def get(path : String) : Bytes
+    @inner.get(path)
+  end
+
+  def get_range(path : String, offset : Int64, length : Int64) : Bytes
+    sleep @delay
+    @inner.get_range(path, offset, length)
+  end
+
+  def head_size(path : String) : Int64
+    @inner.head_size(path)
+  end
+
+  def put(path : String, data : Bytes) : Nil
+    @inner.put(path, data)
+  end
+
+  def list(prefix : String = "") : Array(String)
+    @inner.list(prefix)
+  end
+
+  def exists?(path : String) : Bool
+    @inner.exists?(path)
+  end
+
+  def delete(path : String) : Nil
+    @inner.delete(path)
+  end
 end

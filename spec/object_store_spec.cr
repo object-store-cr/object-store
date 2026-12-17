@@ -194,6 +194,48 @@ describe "LocalObjectStore Durability & Atomic CAS" do
       FileUtils.rm_rf(tmp_dir)
     end
   end
+
+  it "jails LocalObjectStore#resolve to @root and rejects path traversal and escaping absolute paths" do
+    tmp_dir = File.tempname("querious_local_jail")
+    Dir.mkdir_p(tmp_dir)
+    begin
+      local = Querious::IOStore::LocalObjectStore.new(tmp_dir)
+
+      # Valid relative and nested paths (including double-dot inside filenames)
+      local.put("sub/file..name.bin", "ok".to_slice)
+      String.new(local.get("sub/file..name.bin")).should eq("ok")
+      String.new(local.get("./sub/file..name.bin")).should eq("ok")
+      local.list("").should eq(["sub"])
+
+      # Valid absolute path strictly inside @root
+      inside_abs = File.join(File.expand_path(tmp_dir), "sub", "file..name.bin")
+      String.new(local.get(inside_abs)).should eq("ok")
+
+      # Path traversal segments must raise ArgumentError across all operations
+      traversal_paths = [
+        "..",
+        "../outside.txt",
+        "sub/../../outside.txt",
+        "sub/../file..name.bin",
+        "sub\\..\\outside.txt",
+        "/etc/passwd",
+        "//etc/passwd",
+        "#{File.expand_path(tmp_dir)}_sibling/evil.txt",
+        "bad\0null.txt",
+      ]
+
+      traversal_paths.each do |bad|
+        expect_raises(ArgumentError) { local.resolve(bad) }
+        expect_raises(ArgumentError) { local.get(bad) }
+        expect_raises(ArgumentError) { local.put(bad, "x".to_slice) }
+        expect_raises(ArgumentError) { local.exists?(bad) }
+        expect_raises(ArgumentError) { local.delete(bad) }
+        expect_raises(ArgumentError) { local.list(bad) }
+      end
+    ensure
+      FileUtils.rm_rf(tmp_dir)
+    end
+  end
 end
 
 describe Querious::IOStore::RangeReadIO do

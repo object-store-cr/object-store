@@ -175,6 +175,9 @@ module Querious
       getter? durable : Bool
       getter io_workers : Int32
 
+      @canonical_root : String
+      @canonical_root_prefix : String
+
       {% if flag?(:execution_context) %}
         @io_jobs : Channel(Proc(Nil))? = nil
         @io_contexts : Array(Fiber::ExecutionContext::Isolated)? = nil
@@ -189,6 +192,15 @@ module Querious
       )
         raise ArgumentError.new("io_workers must be non-negative, got #{@io_workers}") if @io_workers < 0
         raise ArgumentError.new("io_queue_capacity must be positive, got #{io_queue_capacity}") if io_queue_capacity <= 0
+
+        @canonical_root = @root.empty? ? "" : File.expand_path(@root)
+        @canonical_root_prefix = if @canonical_root.empty?
+                                   ""
+                                 elsif @canonical_root == "/"
+                                   "/"
+                                 else
+                                   "#{@canonical_root}/"
+                                 end
 
         {% if flag?(:execution_context) %}
           if @io_workers > 0
@@ -226,7 +238,37 @@ module Querious
       end
 
       def resolve(path : String) : String
-        @root.empty? ? path : File.join(@root, path)
+        raise ArgumentError.new("Invalid null byte in path") if path.includes?('\0')
+        return path if @canonical_root.empty?
+
+        if contains_parent_segment?(path)
+          raise ArgumentError.new("Path traversal ('..') is not allowed in LocalObjectStore: #{path.inspect}")
+        end
+
+        return @canonical_root if path.empty?
+
+        expanded = File.expand_path(path, @canonical_root)
+        unless expanded == @canonical_root || expanded.starts_with?(@canonical_root_prefix)
+          raise ArgumentError.new("Path escapes LocalObjectStore root #{@root.inspect}: #{path.inspect}")
+        end
+        expanded
+      end
+
+      private def contains_parent_segment?(path : String) : Bool
+        start = 0
+        bytes = path.to_slice
+        len = bytes.size
+        while start < len
+          sep = start
+          while sep < len && bytes[sep] != '/'.ord && bytes[sep] != '\\'.ord
+            sep += 1
+          end
+          if sep - start == 2 && bytes[start] == '.'.ord && bytes[start + 1] == '.'.ord
+            return true
+          end
+          start = sep + 1
+        end
+        false
       end
 
       def get(path : String) : Bytes
@@ -254,7 +296,7 @@ module Querious
           if start >= total
             Bytes.empty
           else
-            actual_len = Math.min(length, total - start).to_i32
+            actual_len = Math.min(Math.min(length, total - start), Int32::MAX.to_i64).to_i32
             result = Bytes.new(actual_len)
             File.open(full, "rb") do |f|
               f.seek(start, IO::Seek::Set)

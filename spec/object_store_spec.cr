@@ -205,7 +205,7 @@ describe "LocalObjectStore Durability & Atomic CAS" do
       local.put("sub/file..name.bin", "ok".to_slice)
       String.new(local.get("sub/file..name.bin")).should eq("ok")
       String.new(local.get("./sub/file..name.bin")).should eq("ok")
-      local.list("").should eq(["sub"])
+      local.list("").should eq(["sub/file..name.bin"])
 
       # Valid absolute path strictly inside @root
       inside_abs = File.join(File.expand_path(tmp_dir), "sub", "file..name.bin")
@@ -637,7 +637,7 @@ describe "LocalObjectStore Isolated I/O Worker Pool" do
 
       local.put_if_absent("alpha/cas.bin", "first".to_slice).should be_true
       local.put_if_absent("alpha/cas.bin", "second".to_slice).should be_false
-      local.list("alpha").should eq(["cas.bin", "one.bin", "stream.bin"])
+      local.list("alpha").should eq(["alpha/cas.bin", "alpha/one.bin", "alpha/stream.bin"])
 
       # Concurrent burst across fibers / parallel execution context
       workers = 16

@@ -38,6 +38,36 @@ module Querious
 
       private record MemKey, path : String, block_idx : Int64
       private record HeadEntry, size : Int64, expires_at : Time::Instant?
+      private record MetaEntry, meta : ObjectMeta, expires_at : Time::Instant?
+
+      private class CachingMultipartUpload
+        include MultipartUpload
+
+        @inner : MultipartUpload
+        @cache : CachingObjectStore
+        @path : String
+
+        def initialize(@inner : MultipartUpload, @cache : CachingObjectStore, @path : String)
+        end
+
+        def put_part(data : Bytes) : Nil
+          @inner.put_part(data)
+        end
+
+        def complete : Nil
+          @inner.complete
+        ensure
+          @cache.invalidate(@path)
+        end
+
+        def abort : Nil
+          @inner.abort
+        end
+
+        def closed? : Bool
+          @inner.closed?
+        end
+      end
 
       private class MemNode
         property path : String
@@ -138,11 +168,13 @@ module Querious
       getter max_head_entries : Int32
       getter metadata_ttl : Time::Span
       getter never_cache_matcher : Proc(String, Bool)?
+      getter? copy_on_read : Bool
 
       @mutable_path_matcher : Proc(String, Bool)?
       @mutex = Mutex.new
       @mutation_epoch : UInt64 = 0_u64
       @head_cache = Hash(String, HeadEntry).new
+      @meta_cache = Hash(String, MetaEntry).new
 
       @mem_by_path = Hash(String, Hash(Int64, MemNode)).new
       @last_mem_path : String? = nil
@@ -182,6 +214,7 @@ module Querious
         @metadata_ttl : Time::Span = DEFAULT_METADATA_TTL,
         @mutable_path_matcher : Proc(String, Bool)? = nil,
         @never_cache_matcher : Proc(String, Bool)? = nil,
+        @copy_on_read : Bool = true,
       )
         raise ArgumentError.new("block_size must be positive, got #{@block_size}") if @block_size <= 0
         raise ArgumentError.new("max_memory_bytes must be non-negative, got #{@max_memory_bytes}") if @max_memory_bytes < 0_i64
@@ -253,6 +286,25 @@ module Querious
         size
       end
 
+      def head(path : String) : ObjectMeta
+        if never_cache_path?(path)
+          @cache_misses.add(1_i64)
+          return @inner.head(path)
+        end
+
+        if cached = lookup_meta(path)
+          @cache_hits.add(1_i64)
+          return cached
+        end
+
+        @cache_misses.add(1_i64)
+        epoch = current_mutation_epoch
+        meta = @inner.head(path)
+        store_meta(path, meta, expected_epoch: epoch)
+        store_head(path, meta.size, expected_epoch: epoch)
+        meta
+      end
+
       def get(path : String) : Bytes
         if never_cache_path?(path)
           @cache_misses.add(1_i64)
@@ -261,7 +313,7 @@ module Querious
 
         if cached = lookup_mem(path, WHOLE_OBJECT_BLOCK_IDX)
           @cache_hits.add(1_i64)
-          return cached
+          return maybe_copy_read(cached)
         end
 
         immutable = !mutable_path?(path)
@@ -271,7 +323,7 @@ module Querious
             @disk_hits.add(1_i64)
             @cache_hits.add(1_i64)
             store_head(path, disk_data.size.to_i64, expected_epoch: epoch)
-            return disk_data
+            return maybe_copy_read(disk_data)
           end
         end
 
@@ -289,7 +341,7 @@ module Querious
 
         if cached = lookup_mem(path, WHOLE_OBJECT_BLOCK_IDX)
           @cache_hits.add(1_i64)
-          return cached
+          return maybe_copy_read(cached)
         end
 
         immutable = !mutable_path?(path)
@@ -299,7 +351,7 @@ module Querious
             @disk_hits.add(1_i64)
             @cache_hits.add(1_i64)
             store_head(path, disk_data.size.to_i64, expected_epoch: epoch)
-            return disk_data
+            return maybe_copy_read(disk_data)
           end
         end
 
@@ -308,6 +360,13 @@ module Querious
         return nil unless data
         cache_whole_object(path, data, immutable, expected_epoch: epoch)
         data
+      end
+
+      def get_opts(path : String, options : GetOptions) : Bytes
+        if options.if_match.nil? && options.if_none_match.nil?
+          return get(path)
+        end
+        @inner.get_opts(path, options)
       end
 
       def get_range(path : String, offset : Int64, length : Int64) : Bytes
@@ -383,7 +442,7 @@ module Querious
             return Bytes.empty if start >= whole.size.to_i64
             avail = whole.size.to_i64 - start
             actual_len = Math.min(length, avail).to_i32
-            return whole[start.to_i32, actual_len]
+            return maybe_copy_read(whole[start.to_i32, actual_len])
           end
 
           if single_blk
@@ -448,6 +507,26 @@ module Querious
         RangeReadIO.new(self, path, chunk_size: @block_size)
       end
 
+      def open_write(path : String, &) : Nil
+        upload = @inner.put_multipart(path)
+        io = MultipartWriteIO.new(upload)
+        begin
+          yield io
+          io.flush
+          upload.complete
+        rescue ex
+          upload.abort unless upload.closed?
+          raise ex
+        ensure
+          io.close
+          invalidate(path)
+        end
+      end
+
+      def put_multipart(path : String) : MultipartUpload
+        CachingMultipartUpload.new(@inner.put_multipart(path), self, path)
+      end
+
       def put(path : String, data : Bytes) : Nil
         @inner.put(path, data)
         invalidate(path)
@@ -457,6 +536,28 @@ module Querious
         created = @inner.put_if_absent(path, data)
         invalidate(path)
         created
+      end
+
+      def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
+        meta = @inner.put_opts(path, data, mode)
+        invalidate(path)
+        meta
+      end
+
+      def copy(from : String, to : String) : Nil
+        @inner.copy(from, to)
+        invalidate(to)
+      end
+
+      def copy_if_not_exists(from : String, to : String) : Nil
+        @inner.copy_if_not_exists(from, to)
+        invalidate(to)
+      end
+
+      def rename(from : String, to : String) : Nil
+        @inner.rename(from, to)
+        invalidate(from)
+        invalidate(to) unless from == to
       end
 
       def delete(path : String) : Nil
@@ -474,6 +575,10 @@ module Querious
         @inner.list(prefix)
       end
 
+      def list_with_delimiter(prefix : String = "") : ListResult
+        @inner.list_with_delimiter(prefix)
+      end
+
       def exists?(path : String) : Bool
         @inner.exists?(path)
       end
@@ -489,6 +594,7 @@ module Querious
         @mutex.synchronize do
           @mutation_epoch &+= 1_u64
           @head_cache.delete(path)
+          @meta_cache.delete(path)
           @in_flight_blocks.reject! { |k, _| k.path == path } unless @in_flight_blocks.empty?
 
           if pmap = @mem_by_path.delete(path)
@@ -533,6 +639,7 @@ module Querious
         @mutex.synchronize do
           @mutation_epoch &+= 1_u64
           @head_cache.clear
+          @meta_cache.clear
           @mem_by_path.clear
           @last_mem_path = nil
           @last_mem_map = nil
@@ -618,12 +725,17 @@ module Querious
       end
 
       @[AlwaysInline]
+      private def maybe_copy_read(slice : Bytes) : Bytes
+        @copy_on_read ? copy_bytes(slice) : slice
+      end
+
+      @[AlwaysInline]
       private def slice_from_block(block_data : Bytes, start : Int64, block_idx : Int64, bsize : Int64, length : Int64) : Bytes
         in_block_off = (start - block_idx * bsize).to_i32
         return Bytes.empty if in_block_off >= block_data.size
         avail = (block_data.size - in_block_off).to_i64
         actual_len = Math.min(length, avail).to_i32
-        block_data[in_block_off, actual_len]
+        maybe_copy_read(block_data[in_block_off, actual_len])
       end
 
       @[AlwaysInline]
@@ -634,7 +746,7 @@ module Querious
         take0 = Math.min(length, avail0.to_i64).to_i32
         rem = length - take0.to_i64
         if rem <= 0_i64 || d0.size < @block_size || d1.empty?
-          return d0[in_off0, take0]
+          return maybe_copy_read(d0[in_off0, take0])
         end
         take1 = Math.min(rem, d1.size.to_i64).to_i32
         dst = alloc_bytes_uninit(take0 + take1)
@@ -833,6 +945,35 @@ module Querious
             @evictions.add(1_i64)
           end
           @head_cache[path] = HeadEntry.new(size, expires_at)
+        end
+      end
+
+      private def lookup_meta(path : String) : ObjectMeta?
+        return nil if @max_head_entries <= 0
+        @mutex.synchronize do
+          entry = @meta_cache.delete(path)
+          return nil unless entry
+          if exp = entry.expires_at
+            return nil if Time.instant >= exp
+          end
+          @meta_cache[path] = entry
+          entry.meta
+        end
+      end
+
+      private def store_meta(path : String, meta : ObjectMeta, expected_epoch : UInt64? = nil) : Nil
+        return if @max_head_entries <= 0
+        should_cache, expires_at = expires_at_for(!mutable_path?(path))
+        return unless should_cache
+
+        @mutex.synchronize do
+          return if expected_epoch && @mutation_epoch != expected_epoch
+          @meta_cache.delete(path)
+          while @meta_cache.size >= @max_head_entries
+            @meta_cache.shift
+            @evictions.add(1_i64)
+          end
+          @meta_cache[path] = MetaEntry.new(meta, expires_at)
         end
       end
 

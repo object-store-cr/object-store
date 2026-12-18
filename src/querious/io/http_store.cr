@@ -1,95 +1,206 @@
 require "http/client"
 require "json"
+require "openssl"
 require "uri"
 require "./object_store"
 require "./range_read_io"
 
 module Querious
   module IOStore
-    # HTTP/HTTPS `ObjectStore` implementation backed by Crystal's `HTTP::Client`.
-    # Supports efficient partial reads via HTTP `Range` requests (`206 Partial Content`
-    # with automatic fallback for `200 OK`) and `HEAD` size inspection.
+    # Hardened HTTP/HTTPS `ObjectStore` implementation backed by pooled keep-alive
+    # `HTTP::Client` connections with:
+    # - Configurable connect/read/write timeouts
+    # - Exponential backoff + jitter retries on 408/429/5xx & transient network errors
+    # - Automatic 301/302/307/308 redirect following
+    # - Efficient partial reads via HTTP `Range` requests (`206 Partial Content`
+    #   with automatic fallback for `200 OK`) and `HEAD` metadata (`ObjectMeta`)
+    # - Conditional reads/writes (`If-Match`, `If-None-Match`)
     class HttpObjectStore
       include ObjectStore
 
+      DEFAULT_MAX_RETRIES     = 3
+      DEFAULT_BASE_BACKOFF_MS = 50
+      DEFAULT_MAX_BACKOFF_MS  = 5_000_i64
+      DEFAULT_CONNECT_TIMEOUT = 10.seconds
+      DEFAULT_READ_TIMEOUT    = 30.seconds
+      DEFAULT_WRITE_TIMEOUT   = 30.seconds
+      DEFAULT_MAX_REDIRECTS   = 5
+      DEFAULT_MAX_POOL_SIZE   = 16
+
+      RETRIABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+      REDIRECT_STATUS_CODES  = {301, 302, 307, 308}
+
+      private struct OriginKey
+        getter scheme : String
+        getter host : String
+        getter port : Int32
+
+        def initialize(@scheme : String, @host : String, @port : Int32)
+        end
+
+        def_equals_and_hash @scheme, @host, @port
+      end
+
       getter base_url : String
       getter default_headers : HTTP::Headers
+      getter max_retries : Int32
+      getter base_backoff_ms : Int32
+      getter max_backoff_ms : Int64
+      getter connect_timeout : Time::Span
+      getter read_timeout : Time::Span
+      getter write_timeout : Time::Span
+      getter max_redirects : Int32
+      getter max_pool_size : Int32
+
+      @pool_mutex = Mutex.new
+      @pool = Hash(OriginKey, Array(HTTP::Client)).new
+      @closed = Atomic(Bool).new(false)
 
       def initialize(
         @base_url : String,
         @default_headers : HTTP::Headers = HTTP::Headers.new,
+        @max_retries : Int32 = DEFAULT_MAX_RETRIES,
+        @base_backoff_ms : Int32 = DEFAULT_BASE_BACKOFF_MS,
+        @max_backoff_ms : Int64 = DEFAULT_MAX_BACKOFF_MS,
+        @connect_timeout : Time::Span = DEFAULT_CONNECT_TIMEOUT,
+        @read_timeout : Time::Span = DEFAULT_READ_TIMEOUT,
+        @write_timeout : Time::Span = DEFAULT_WRITE_TIMEOUT,
+        @max_redirects : Int32 = DEFAULT_MAX_REDIRECTS,
+        @max_pool_size : Int32 = DEFAULT_MAX_POOL_SIZE,
       )
+        raise ArgumentError.new("max_retries must be non-negative, got #{@max_retries}") if @max_retries < 0
+        raise ArgumentError.new("base_backoff_ms must be non-negative, got #{@base_backoff_ms}") if @base_backoff_ms < 0
+        raise ArgumentError.new("max_redirects must be non-negative, got #{@max_redirects}") if @max_redirects < 0
+        raise ArgumentError.new("max_pool_size must be non-negative, got #{@max_pool_size}") if @max_pool_size < 0
+      end
+
+      def close : Nil
+        return if @closed.swap(true)
+        clients = [] of HTTP::Client
+        @pool_mutex.synchronize do
+          @pool.each_value { |arr| clients.concat(arr) }
+          @pool.clear
+        end
+        clients.each { |c| c.close rescue nil }
+      end
+
+      def closed? : Bool
+        @closed.get
+      end
+
+      def pooled_connections : Int32
+        @pool_mutex.synchronize do
+          total = 0
+          @pool.each_value { |arr| total += arr.size }
+          total
+        end
       end
 
       def get(path : String) : Bytes
         url = build_url(path)
-        HTTP::Client.get(url, headers: build_headers) do |resp|
-          unless resp.success?
-            body = resp.body_io.gets_to_end
-            if resp.status_code == 404
-              raise NotFoundError.new("HttpObjectStore GET #{url} failed (404): #{body}")
-            end
-            raise Error.new("HttpObjectStore GET #{url} failed (#{resp.status_code}): #{body}")
-          end
-          resp.body_io.getb_to_end
+        status, _headers, body = execute_request("GET", url, build_headers)
+        if status == 404
+          raise NotFoundError.new("HttpObjectStore GET #{url} failed (404): #{String.new(body)}")
         end
+        unless (200..299).includes?(status)
+          raise Error.new("HttpObjectStore GET #{url} failed (#{status}): #{String.new(body)}")
+        end
+        body
       end
 
       def get_if_exists(path : String) : Bytes?
         url = build_url(path)
-        HTTP::Client.get(url, headers: build_headers) do |resp|
-          if resp.status_code == 404
-            resp.body_io.gets_to_end
-            nil
-          elsif resp.success?
-            resp.body_io.getb_to_end
-          else
-            body = resp.body_io.gets_to_end
-            raise Error.new("HttpObjectStore GET #{url} failed (#{resp.status_code}): #{body}")
-          end
+        status, _headers, body = execute_request("GET", url, build_headers)
+        return nil if status == 404
+        return body if (200..299).includes?(status)
+        raise Error.new("HttpObjectStore GET #{url} failed (#{status}): #{String.new(body)}")
+      end
+
+      def get_opts(path : String, options : GetOptions) : Bytes
+        url = build_url(path)
+        headers = build_headers
+        if im = options.if_match
+          headers["If-Match"] = im
+        end
+        if inm = options.if_none_match
+          headers["If-None-Match"] = inm
+        end
+        status, _resp_headers, body = execute_request("GET", url, headers)
+        case status
+        when 200..299
+          body
+        when 304
+          raise NotModifiedError.new("HttpObjectStore GET #{url} not modified (304)")
+        when 412
+          raise PreconditionFailedError.new("HttpObjectStore GET #{url} precondition failed (412): #{String.new(body)}")
+        when 404
+          raise NotFoundError.new("HttpObjectStore GET #{url} failed (404): #{String.new(body)}")
+        else
+          raise Error.new("HttpObjectStore GET #{url} failed (#{status}): #{String.new(body)}")
         end
       end
 
       def get_range(path : String, offset : Int64, length : Int64) : Bytes
-        return Bytes.empty if length <= 0_i64
+        if length <= 0_i64
+          # Verify object exists consistently with MemoryObjectStore & LocalObjectStore
+          head_size(path)
+          return Bytes.empty
+        end
+
         start = offset < 0_i64 ? 0_i64 : offset
-        end_byte = start + length - 1_i64
+        end_byte = (length - 1_i64 > Int64::MAX - start) ? Int64::MAX : (start + length - 1_i64)
 
         url = build_url(path)
         headers = build_headers
         headers["Range"] = "bytes=#{start}-#{end_byte}"
 
-        HTTP::Client.get(url, headers: headers) do |resp|
-          case resp.status_code
-          when 206
-            resp.body_io.getb_to_end
-          when 200
-            data = resp.body_io.getb_to_end
-            return Bytes.empty if start >= data.size.to_i64
-            actual_len = Math.min(length, data.size.to_i64 - start).to_i32
-            result = Bytes.new(actual_len)
-            data[start.to_i32, actual_len].copy_to(result)
-            result
-          when 416
-            Bytes.empty
-          else
-            body = resp.body_io.gets_to_end
-            raise Error.new("HttpObjectStore range GET #{url} failed (#{resp.status_code}): #{body}")
-          end
+        status, _resp_headers, body = execute_request("GET", url, headers)
+        case status
+        when 206
+          body
+        when 200
+          return Bytes.empty if start >= body.size.to_i64
+          actual_len = Math.min(Math.min(length, body.size.to_i64 - start), Int32::MAX.to_i64).to_i32
+          result = Bytes.new(actual_len)
+          body[start.to_i32, actual_len].copy_to(result)
+          result
+        when 416
+          Bytes.empty
+        when 404
+          raise NotFoundError.new("HttpObjectStore range GET #{url} failed (404): #{String.new(body)}")
+        else
+          raise Error.new("HttpObjectStore range GET #{url} failed (#{status}): #{String.new(body)}")
         end
       end
 
-      def head_size(path : String) : Int64
+      def head(path : String) : ObjectMeta
         url = build_url(path)
-        resp = HTTP::Client.head(url, headers: build_headers)
-        unless resp.success?
-          raise Error.new("HttpObjectStore HEAD #{url} failed (#{resp.status_code})")
+        status, headers, _body = execute_request("HEAD", url, build_headers)
+        if status == 404
+          raise NotFoundError.new("HttpObjectStore HEAD #{url} failed (404)")
         end
-        if cl = resp.headers["Content-Length"]?
-          cl.to_i64
-        else
-          get(path).size.to_i64
+        unless (200..299).includes?(status)
+          raise Error.new("HttpObjectStore HEAD #{url} failed (#{status})")
         end
+        size = if cl = headers["Content-Length"]?
+                 cl.to_i64
+               else
+                 get(path).size.to_i64
+               end
+        last_mod = headers["Last-Modified"]?.try { |lm| HTTP.parse_time(lm) }
+        etag = headers["ETag"]?
+        version = headers["x-amz-version-id"]? || headers["X-Object-Version"]?
+        ObjectMeta.new(
+          path: path,
+          size: size,
+          last_modified: last_mod,
+          e_tag: etag,
+          version: version,
+        )
+      end
+
+      def head_size(path : String) : Int64
+        head(path).size
       end
 
       def open_read_io(path : String) : IO
@@ -100,9 +211,9 @@ module Querious
         url = build_url(path)
         headers = build_headers
         headers["Content-Length"] = data.size.to_s
-        resp = HTTP::Client.put(url, headers: headers, body: data)
-        unless resp.success?
-          raise Error.new("HttpObjectStore PUT #{url} failed (#{resp.status_code}): #{resp.body}")
+        status, _resp_headers, body = execute_request("PUT", url, headers, body: data)
+        unless (200..299).includes?(status)
+          raise Error.new("HttpObjectStore PUT #{url} failed (#{status}): #{String.new(body)}")
         end
       end
 
@@ -111,34 +222,65 @@ module Querious
         headers = build_headers
         headers["Content-Length"] = data.size.to_s
         headers["If-None-Match"] = "*"
-        resp = HTTP::Client.put(url, headers: headers, body: data)
-        return true if resp.success?
-        return false if resp.status_code == 412 || resp.status_code == 409
-        raise Error.new("HttpObjectStore conditional PUT #{url} failed (#{resp.status_code}): #{resp.body}")
+        status, _resp_headers, body = execute_request("PUT", url, headers, body: data)
+        return true if (200..299).includes?(status)
+        return false if status == 412 || status == 409
+        raise Error.new("HttpObjectStore conditional PUT #{url} failed (#{status}): #{String.new(body)}")
+      end
+
+      def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
+        url = build_url(path)
+        headers = build_headers
+        headers["Content-Length"] = data.size.to_s
+        case mode.kind
+        when .overwrite?
+          # Unconditional PUT
+        when .create?
+          headers["If-None-Match"] = "*"
+        when .update?
+          headers["If-Match"] = mode.e_tag.not_nil!
+        end
+
+        status, resp_headers, body = execute_request("PUT", url, headers, body: data)
+        if status == 412 || status == 409 || (mode.update? && status == 404)
+          raise PreconditionFailedError.new("HttpObjectStore conditional PUT #{url} failed (#{status}): #{String.new(body)}")
+        end
+        unless (200..299).includes?(status)
+          raise Error.new("HttpObjectStore PUT #{url} failed (#{status}): #{String.new(body)}")
+        end
+
+        if etag = resp_headers["ETag"]?
+          last_mod = resp_headers["Last-Modified"]?.try { |lm| HTTP.parse_time(lm) }
+          version = resp_headers["x-amz-version-id"]? || resp_headers["X-Object-Version"]?
+          ObjectMeta.new(path: path, size: data.size.to_i64, last_modified: last_mod, e_tag: etag, version: version)
+        else
+          head(path)
+        end
       end
 
       def exists?(path : String) : Bool
         url = build_url(path)
-        resp = HTTP::Client.head(url, headers: build_headers)
-        resp.success?
+        status, _headers, _body = execute_request("HEAD", url, build_headers)
+        (200..299).includes?(status)
       end
 
       def delete(path : String) : Nil
         url = build_url(path)
-        resp = HTTP::Client.delete(url, headers: build_headers)
-        return if resp.success? || resp.status_code == 404
-        raise Error.new("HttpObjectStore DELETE #{url} failed (#{resp.status_code}): #{resp.body}")
+        status, _headers, body = execute_request("DELETE", url, build_headers)
+        return if (200..299).includes?(status) || status == 404
+        raise Error.new("HttpObjectStore DELETE #{url} failed (#{status}): #{String.new(body)}")
       end
 
       def list(prefix : String = "") : Array(String)
         url = prefix.empty? ? build_url("") : "#{build_url("")}?prefix=#{URI.encode_www_form(prefix)}"
-        resp = HTTP::Client.get(url, headers: build_headers)
-        return [] of String unless resp.success?
+        status, headers, raw_body = execute_request("GET", url, build_headers)
+        return [] of String unless (200..299).includes?(status)
 
-        content_type = resp.headers["Content-Type"]? || ""
+        body_str = String.new(raw_body)
+        content_type = headers["Content-Type"]? || ""
         keys = [] of String
         if content_type.includes?("application/json")
-          parsed = JSON.parse(resp.body)
+          parsed = JSON.parse(body_str)
           if arr = parsed.as_a?
             arr.each { |item| item.as_s?.try { |s| keys << s } }
           elsif obj = parsed.as_h?
@@ -147,7 +289,7 @@ module Querious
             end
           end
         elsif content_type.includes?("text/plain")
-          resp.body.each_line do |line|
+          body_str.each_line do |line|
             trimmed = line.strip
             keys << trimmed unless trimmed.empty?
           end
@@ -160,6 +302,227 @@ module Querious
         end
       rescue JSON::ParseException | IO::Error
         [] of String
+      end
+
+      # Executes an HTTP request with keep-alive connection pooling, automatic
+      # 301/302/307/308 redirect following, and exponential backoff + jitter
+      # retries on 408/429/5xx and transient network errors.
+      private def execute_request(
+        method : String,
+        url : String,
+        headers : HTTP::Headers,
+        body : Bytes? = nil,
+      ) : {Int32, HTTP::Headers, Bytes}
+        attempt = 0
+        loop do
+          begin
+            status, resp_headers, resp_body = execute_with_redirects(method, url, headers, body)
+            if RETRIABLE_STATUS_CODES.includes?(status) && attempt < @max_retries
+              sleep compute_backoff(attempt, resp_headers["Retry-After"]?)
+              attempt += 1
+              next
+            end
+            return {status, resp_headers, resp_body}
+          rescue ex : IO::Error | Socket::Error | OpenSSL::SSL::Error
+            if attempt < @max_retries
+              sleep compute_backoff(attempt, nil)
+              attempt += 1
+              next
+            end
+            raise Error.new("HttpObjectStore #{method} #{url} failed after #{attempt + 1} attempts: #{ex.message}", cause: ex)
+          end
+        end
+      end
+
+      private def execute_with_redirects(
+        method : String,
+        url : String,
+        headers : HTTP::Headers,
+        body : Bytes?,
+      ) : {Int32, HTTP::Headers, Bytes}
+        current_url = url
+        current_headers = headers
+        redirects = 0
+
+        loop do
+          uri = URI.parse(current_url)
+          status, resp_headers, resp_body = perform_single_request(method, uri, current_headers, body)
+
+          if REDIRECT_STATUS_CODES.includes?(status)
+            location = resp_headers["Location"]?
+            unless location && !location.empty?
+              raise Error.new("HttpObjectStore #{method} #{current_url} returned redirect #{status} without Location header")
+            end
+            if redirects >= @max_redirects
+              raise Error.new("HttpObjectStore #{method} #{url} exceeded max redirects (#{@max_redirects})")
+            end
+
+            next_uri = uri.resolve(location)
+            if next_uri.scheme != uri.scheme || next_uri.host != uri.host || effective_port(next_uri) != effective_port(uri)
+              current_headers = current_headers.dup
+              current_headers.delete("Authorization")
+            end
+            current_url = next_uri.to_s
+            redirects += 1
+            next
+          end
+
+          return {status, resp_headers, resp_body}
+        end
+      end
+
+      private def perform_single_request(
+        method : String,
+        uri : URI,
+        headers : HTTP::Headers,
+        body : Bytes?,
+      ) : {Int32, HTTP::Headers, Bytes}
+        key = origin_key(uri)
+        req_path = uri.request_target
+        req_headers = headers.dup
+        req_headers["Connection"] = "keep-alive" unless req_headers.has_key?("Connection")
+
+        client, reused = checkout_client(key)
+        keep = false
+        begin
+          status = 0
+          resp_headers = HTTP::Headers.new
+          resp_body = Bytes.empty
+
+          req_body : IO? = body ? IO::Memory.new(body, writable: false) : nil
+          client.exec(method, req_path, headers: req_headers, body: req_body) do |resp|
+            status = resp.status_code
+            resp_headers = resp.headers
+            if method != "HEAD" && (bio = resp.body_io?)
+              resp_body = bio.getb_to_end
+            end
+            keep = resp.keep_alive?
+          end
+
+          return {status, resp_headers, resp_body}
+        rescue ex : IO::Error | Socket::Error | OpenSSL::SSL::Error
+          keep = false
+          client.close rescue nil
+          # If a pooled keep-alive socket was closed remotely before our request,
+          # retry once immediately on a fresh connection before counting against retries.
+          if reused
+            return perform_fresh_request(method, uri, req_path, req_headers, body)
+          end
+          raise ex
+        ensure
+          if keep && !@closed.get
+            checkin_client(key, client)
+          else
+            client.close rescue nil
+          end
+        end
+      end
+
+      private def perform_fresh_request(
+        method : String,
+        uri : URI,
+        req_path : String,
+        req_headers : HTTP::Headers,
+        body : Bytes?,
+      ) : {Int32, HTTP::Headers, Bytes}
+        key = origin_key(uri)
+        client = build_client(key)
+        keep = false
+        begin
+          status = 0
+          resp_headers = HTTP::Headers.new
+          resp_body = Bytes.empty
+
+          req_body : IO? = body ? IO::Memory.new(body, writable: false) : nil
+          client.exec(method, req_path, headers: req_headers, body: req_body) do |resp|
+            status = resp.status_code
+            resp_headers = resp.headers
+            if method != "HEAD" && (bio = resp.body_io?)
+              resp_body = bio.getb_to_end
+            end
+            keep = resp.keep_alive?
+          end
+
+          {status, resp_headers, resp_body}
+        ensure
+          if keep && !@closed.get
+            checkin_client(key, client)
+          else
+            client.close rescue nil
+          end
+        end
+      end
+
+      private def checkout_client(key : OriginKey) : {HTTP::Client, Bool}
+        if @max_pool_size > 0 && !@closed.get
+          pooled = @pool_mutex.synchronize do
+            arr = @pool[key]?
+            arr && !arr.empty? ? arr.pop : nil
+          end
+          return {pooled, true} if pooled
+        end
+        {build_client(key), false}
+      end
+
+      private def checkin_client(key : OriginKey, client : HTTP::Client) : Nil
+        if @max_pool_size <= 0 || @closed.get
+          client.close rescue nil
+          return
+        end
+        stored = @pool_mutex.synchronize do
+          arr = @pool[key] ||= [] of HTTP::Client
+          if arr.size < @max_pool_size
+            arr << client
+            true
+          else
+            false
+          end
+        end
+        client.close rescue nil unless stored
+      end
+
+      private def build_client(key : OriginKey) : HTTP::Client
+        tls = key.scheme == "https"
+        client = HTTP::Client.new(key.host, port: key.port, tls: tls)
+        client.connect_timeout = @connect_timeout
+        client.read_timeout = @read_timeout
+        client.write_timeout = @write_timeout
+        client
+      end
+
+      private def origin_key(uri : URI) : OriginKey
+        scheme = (uri.scheme || "http").downcase
+        host = uri.host || raise ArgumentError.new("Missing host in URL: #{uri}")
+        port = effective_port(uri)
+        OriginKey.new(scheme, host, port)
+      end
+
+      private def effective_port(uri : URI) : Int32
+        if p = uri.port
+          p
+        else
+          (uri.scheme || "http").downcase == "https" ? 443 : 80
+        end
+      end
+
+      private def compute_backoff(attempt : Int32, retry_after : String?) : Time::Span
+        if ra = retry_after
+          if secs = ra.strip.to_i64?
+            if secs >= 0
+              ms = Math.min(secs * 1000_i64, @max_backoff_ms)
+              return ms.milliseconds
+            end
+          end
+        end
+
+        shift = Math.min(attempt, 20)
+        exp_ms = @base_backoff_ms.to_i64 * (1_i64 << shift)
+        capped = Math.min(exp_ms, @max_backoff_ms)
+        return Time::Span::ZERO if capped <= 0_i64
+
+        half = capped // 2
+        jitter = half > 0 ? Random.rand(half + 1) : 0_i64
+        (half + jitter).milliseconds
       end
 
       private def build_url(path : String) : String

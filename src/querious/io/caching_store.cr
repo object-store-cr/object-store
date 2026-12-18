@@ -166,6 +166,7 @@ module Querious
       getter disk_cache_dir : String?
       getter max_disk_bytes : Int64
       getter max_head_entries : Int32
+      getter max_open_disk_fds : Int32
       getter metadata_ttl : Time::Span
       getter never_cache_matcher : Proc(String, Bool)?
       getter? copy_on_read : Bool
@@ -215,16 +216,34 @@ module Querious
         @mutable_path_matcher : Proc(String, Bool)? = nil,
         @never_cache_matcher : Proc(String, Bool)? = nil,
         @copy_on_read : Bool = true,
+        @max_open_disk_fds : Int32 = DEFAULT_MAX_OPEN_DISK_FDS,
       )
         raise ArgumentError.new("block_size must be positive, got #{@block_size}") if @block_size <= 0
         raise ArgumentError.new("max_memory_bytes must be non-negative, got #{@max_memory_bytes}") if @max_memory_bytes < 0_i64
         raise ArgumentError.new("max_object_cache_bytes must be non-negative, got #{@max_object_cache_bytes}") if @max_object_cache_bytes < 0_i64
         raise ArgumentError.new("max_disk_bytes must be non-negative, got #{@max_disk_bytes}") if @max_disk_bytes < 0_i64
         raise ArgumentError.new("max_head_entries must be non-negative, got #{@max_head_entries}") if @max_head_entries < 0
+        raise ArgumentError.new("max_open_disk_fds must be non-negative, got #{@max_open_disk_fds}") if @max_open_disk_fds < 0
 
         if dir = @disk_cache_dir
           init_disk_cache(dir)
         end
+      end
+
+      # Closes all cached disk-cache file descriptors immediately without deleting
+      # on-disk cache files (preserving warm-start across restarts).
+      def close : Nil
+        fds_to_close = [] of Int32
+        @mutex.synchronize do
+          while node = @fd_head
+            close_disk_node_fd_locked(node, fds_to_close)
+          end
+        end
+        fds_to_close.each { |fd| LibC.close(fd) }
+      end
+
+      def open_fd_count : Int32
+        @mutex.synchronize { @open_fd_count }
       end
 
       def finalize
@@ -1218,11 +1237,11 @@ module Querious
       end
 
       private def attach_fd_locked(node : DiskNode, fd : Int32, fds_to_close : Array(Int32)) : Bool
-        if node.fd >= 0 || node.fd_closing
+        if @max_open_disk_fds <= 0 || node.fd >= 0 || node.fd_closing
           return false
         end
 
-        while @open_fd_count >= DEFAULT_MAX_OPEN_DISK_FDS
+        while @open_fd_count >= @max_open_disk_fds
           victim = @fd_head
           while victim && victim.fd_readers > 0
             victim = victim.fd_next
@@ -1235,7 +1254,7 @@ module Querious
           fds_to_close << vfd if vfd >= 0
         end
 
-        if @open_fd_count >= DEFAULT_MAX_OPEN_DISK_FDS
+        if @open_fd_count >= @max_open_disk_fds
           return false
         end
 
@@ -1246,6 +1265,7 @@ module Querious
       end
 
       private def close_disk_node_fd_locked(node : DiskNode, fds_to_close : Array(Int32)) : Nil
+        return if node.fd_closing
         node.fd_closing = true
         if node.fd >= 0
           unlink_fd_node_locked(node)

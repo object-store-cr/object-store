@@ -32,13 +32,48 @@ module Querious
       DEFAULT_MAX_DISK_BYTES         = 4_i64 * 1024 * 1024 * 1024  # 4 GiB
       DEFAULT_MAX_HEAD_ENTRIES       = 16_384
       DEFAULT_METADATA_TTL           = 2.seconds
+      DEFAULT_MAX_OPEN_DISK_FDS      = 128
 
       private WHOLE_OBJECT_BLOCK_IDX = -1_i64
 
       private record MemKey, path : String, block_idx : Int64
-      private record MemEntry, data : Bytes, expires_at : Time::Instant?
       private record HeadEntry, size : Int64, expires_at : Time::Instant?
-      private record DiskEntry, path : String?, disk_path : String, size : Int64
+
+      private class MemNode
+        property path : String
+        property block_idx : Int64
+        property data : Bytes
+        property expires_at : Time::Instant?
+        property prev : MemNode? = nil
+        property next : MemNode? = nil
+
+        def initialize(@path : String, @block_idx : Int64, @data : Bytes, @expires_at : Time::Instant?)
+        end
+      end
+
+      private class DiskNode
+        property disk_key : String
+        property path : String?
+        property block_idx : Int64?
+        property disk_path : String
+        property size : Int64
+        property prev : DiskNode? = nil
+        property next : DiskNode? = nil
+        property fd : Int32 = -1
+        property fd_readers : Int32 = 0
+        property fd_closing : Bool = false
+        property fd_prev : DiskNode? = nil
+        property fd_next : DiskNode? = nil
+
+        def initialize(
+          @disk_key : String,
+          @path : String?,
+          @block_idx : Int64?,
+          @disk_path : String,
+          @size : Int64,
+        )
+        end
+      end
 
       private class InFlightBlock
         @mutex = Mutex.new
@@ -108,14 +143,28 @@ module Querious
       @mutex = Mutex.new
       @mutation_epoch : UInt64 = 0_u64
       @head_cache = Hash(String, HeadEntry).new
-      @mem_cache = Hash(MemKey, MemEntry).new
-      @path_keys = Hash(String, Set(Int64)).new
+
+      @mem_by_path = Hash(String, Hash(Int64, MemNode)).new
+      @last_mem_path : String? = nil
+      @last_mem_map : Hash(Int64, MemNode)? = nil
+      @mem_head : MemNode? = nil
+      @mem_tail : MemNode? = nil
+      @whole_object_count = 0
       @in_flight_blocks = Hash(MemKey, InFlightBlock).new
       @memory_used_bytes = 0_i64
 
-      @disk_entries = Hash(String, DiskEntry).new
-      @path_disk_keys = Hash(String, Set(String)).new
+      @disk_entries = Hash(String, DiskNode).new
+      @disk_by_path = Hash(String, Hash(Int64, DiskNode)).new
+      @last_disk_path : String? = nil
+      @last_disk_map : Hash(Int64, DiskNode)? = nil
+      @disk_head : DiskNode? = nil
+      @disk_tail : DiskNode? = nil
+      @unmapped_disk_entries = 0
       @disk_used_bytes = 0_i64
+
+      @fd_head : DiskNode? = nil
+      @fd_tail : DiskNode? = nil
+      @open_fd_count = 0
 
       @cache_hits = Atomic(Int64).new(0_i64)
       @cache_misses = Atomic(Int64).new(0_i64)
@@ -143,6 +192,19 @@ module Querious
         if dir = @disk_cache_dir
           init_disk_cache(dir)
         end
+      end
+
+      def finalize
+        node = @fd_head
+        while node
+          fd = node.fd
+          node.fd = -1
+          LibC.close(fd) if fd >= 0
+          node = node.fd_next
+        end
+        @fd_head = nil
+        @fd_tail = nil
+        @open_fd_count = 0
       end
 
       def cache_hits : Int64
@@ -197,24 +259,19 @@ module Querious
           return @inner.get(path)
         end
 
-        key = MemKey.new(path, WHOLE_OBJECT_BLOCK_IDX)
-        if cached = lookup_mem(key)
+        if cached = lookup_mem(path, WHOLE_OBJECT_BLOCK_IDX)
           @cache_hits.add(1_i64)
-          return copy_bytes(cached)
+          return cached
         end
 
         immutable = !mutable_path?(path)
         epoch = current_mutation_epoch
         if immutable && disk_enabled?
-          disk_key = object_disk_key(path)
-          if disk_data = read_disk(disk_key, path)
+          if disk_data = read_disk_for_key(path, WHOLE_OBJECT_BLOCK_IDX, store_in_ram_up_to: @max_object_cache_bytes, expected_epoch: epoch)
             @disk_hits.add(1_i64)
             @cache_hits.add(1_i64)
             store_head(path, disk_data.size.to_i64, expected_epoch: epoch)
-            if disk_data.size.to_i64 <= @max_object_cache_bytes
-              store_mem(key, disk_data, nil, expected_epoch: epoch)
-            end
-            return copy_bytes(disk_data)
+            return disk_data
           end
         end
 
@@ -230,24 +287,19 @@ module Querious
           return @inner.get_if_exists(path)
         end
 
-        key = MemKey.new(path, WHOLE_OBJECT_BLOCK_IDX)
-        if cached = lookup_mem(key)
+        if cached = lookup_mem(path, WHOLE_OBJECT_BLOCK_IDX)
           @cache_hits.add(1_i64)
-          return copy_bytes(cached)
+          return cached
         end
 
         immutable = !mutable_path?(path)
         epoch = current_mutation_epoch
         if immutable && disk_enabled?
-          disk_key = object_disk_key(path)
-          if disk_data = read_disk(disk_key, path)
+          if disk_data = read_disk_for_key(path, WHOLE_OBJECT_BLOCK_IDX, store_in_ram_up_to: @max_object_cache_bytes, expected_epoch: epoch)
             @disk_hits.add(1_i64)
             @cache_hits.add(1_i64)
             store_head(path, disk_data.size.to_i64, expected_epoch: epoch)
-            if disk_data.size.to_i64 <= @max_object_cache_bytes
-              store_mem(key, disk_data, nil, expected_epoch: epoch)
-            end
-            return copy_bytes(disk_data)
+            return disk_data
           end
         end
 
@@ -260,40 +312,114 @@ module Querious
 
       def get_range(path : String, offset : Int64, length : Int64) : Bytes
         return Bytes.empty if length <= 0_i64
-        if never_cache_path?(path)
+
+        custom_never_cache = !@never_cache_matcher.nil?
+        if custom_never_cache && never_cache_path?(path)
           @cache_misses.add(1_i64)
           return @inner.get_range(path, offset, length)
         end
 
         start = offset < 0_i64 ? 0_i64 : offset
-
-        # Fast path: serve directly if the whole object is already cached in RAM.
-        whole_key = MemKey.new(path, WHOLE_OBJECT_BLOCK_IDX)
-        if whole = lookup_mem(whole_key)
-          @cache_hits.add(1_i64)
-          return Bytes.empty if start >= whole.size.to_i64
-          avail = whole.size.to_i64 - start
-          actual_len = Math.min(length, avail).to_i32
-          return copy_bytes(whole[start.to_i32, actual_len])
-        end
-
         bsize = @block_size.to_i64
         first_block = start // bsize
         end_pos = (length - 1_i64 > Int64::MAX - start) ? Int64::MAX : (start + length - 1_i64)
         last_block = end_pos // bsize
-        immutable = !mutable_path?(path)
 
-        # Single-block fast path avoids intermediate IO::Memory allocation.
-        if first_block == last_block
-          block_data = fetch_block(path, first_block, immutable)
-          in_block_off = (start - first_block * bsize).to_i32
-          return Bytes.empty if in_block_off >= block_data.size
-          avail = (block_data.size - in_block_off).to_i64
-          actual_len = Math.min(length, avail).to_i32
-          return copy_bytes(block_data[in_block_off, actual_len])
+        # Single-lock fast path for RAM hits (whole object, single block, or 2-block straddle)
+        # and direct mapped NVMe disk hits (single block).
+        if @max_memory_bytes > 0_i64
+          whole_data : Bytes? = nil
+          b0_data : Bytes? = nil
+          b1_data : Bytes? = nil
+          disk_hit_node : DiskNode? = nil
+          disk_hit_fd = -1
+          disk_hit_dpath = ""
+          disk_hit_size = 0_i64
+          disk_hit_epoch = 0_u64
+          single_blk = first_block == last_block
+          two_blks = last_block == first_block + 1_i64
+
+          @mutex.synchronize do
+            if pmap = mem_map_for_path_locked(path)
+              if @whole_object_count > 0
+                whole_data = lookup_mem_in_map_locked(pmap, WHOLE_OBJECT_BLOCK_IDX)
+              end
+
+              if whole_data.nil?
+                if single_blk
+                  b0_data = lookup_mem_in_map_locked(pmap, first_block)
+                elsif two_blks
+                  if d0 = lookup_mem_in_map_locked(pmap, first_block)
+                    if d1 = lookup_mem_in_map_locked(pmap, last_block)
+                      b0_data = d0
+                      b1_data = d1
+                    end
+                  end
+                end
+              end
+            end
+
+            if whole_data.nil? && single_blk && b0_data.nil? && disk_enabled? && @mutable_path_matcher.nil?
+              if @in_flight_blocks.empty? || !@in_flight_blocks.has_key?(MemKey.new(path, first_block))
+                if dmap = disk_map_for_path_locked(path)
+                  if dnode = dmap[first_block]?
+                    disk_hit_node = dnode
+                    disk_hit_dpath = dnode.disk_path
+                    disk_hit_size = dnode.size
+                    disk_hit_epoch = @mutation_epoch
+                    if dnode.fd >= 0 && !dnode.fd_closing
+                      dnode.fd_readers += 1
+                      disk_hit_fd = dnode.fd
+                      touch_fd_node_locked(dnode)
+                    end
+                  end
+                end
+              end
+            end
+          end
+
+          if whole = whole_data
+            @cache_hits.add(1_i64)
+            return Bytes.empty if start >= whole.size.to_i64
+            avail = whole.size.to_i64 - start
+            actual_len = Math.min(length, avail).to_i32
+            return whole[start.to_i32, actual_len]
+          end
+
+          if single_blk
+            if block_data = b0_data
+              @cache_hits.add(1_i64)
+              return slice_from_block(block_data, start, first_block, bsize, length)
+            end
+
+            if dnode = disk_hit_node
+              if disk_data = complete_mapped_disk_read(path, first_block, dnode, disk_hit_fd, disk_hit_dpath, disk_hit_size, disk_hit_epoch)
+                @disk_hits.add(1_i64)
+                @cache_hits.add(1_i64)
+                return slice_from_block(disk_data, start, first_block, bsize, length)
+              end
+            end
+          elsif two_blks && (d0 = b0_data) && (d1 = b1_data)
+            @cache_hits.add(2_i64)
+            return slice_from_two_blocks(d0, d1, start, first_block, bsize, length)
+          end
         end
 
-        out = IO::Memory.new
+        if !custom_never_cache && never_cache_path?(path)
+          @cache_misses.add(1_i64)
+          return @inner.get_range(path, offset, length)
+        end
+
+        immutable = !mutable_path?(path)
+
+        # Single-block path avoids intermediate IO::Memory allocation.
+        if first_block == last_block
+          block_data = fetch_block(path, first_block, immutable)
+          return slice_from_block(block_data, start, first_block, bsize, length)
+        end
+
+        initial_cap = Math.min(length, 64_i64 * 1024 * 1024).to_i32
+        buf_io = IO::Memory.new(initial_cap)
         remaining = length
         cur_pos = start
         block_idx = first_block
@@ -306,7 +432,7 @@ module Querious
 
           available = block_data.size - in_block_off
           take = Math.min(remaining, available.to_i64).to_i32
-          out.write(block_data[in_block_off, take])
+          buf_io.write(block_data[in_block_off, take])
           cur_pos += take.to_i64
           remaining -= take.to_i64
 
@@ -315,7 +441,7 @@ module Querious
           block_idx += 1_i64
         end
 
-        out.to_slice
+        buf_io.to_slice
       end
 
       def open_read_io(path : String) : IO
@@ -356,58 +482,80 @@ module Querious
       # in O(cached blocks for path) time without hashing under `@mutex`.
       def invalidate(path : String) : Nil
         to_unlink = [] of String
-        obj_dkey = disk_enabled? ? object_disk_key(path) : nil
+        fds_to_close = [] of Int32
+        need_obj_dkey = disk_enabled? && @mutex.synchronize { @unmapped_disk_entries > 0 }
+        obj_dkey = need_obj_dkey ? object_disk_key(path) : nil
 
         @mutex.synchronize do
           @mutation_epoch &+= 1_u64
           @head_cache.delete(path)
-          @in_flight_blocks.reject! { |k, _| k.path == path }
+          @in_flight_blocks.reject! { |k, _| k.path == path } unless @in_flight_blocks.empty?
 
-          if block_indices = @path_keys.delete(path)
-            block_indices.each do |bidx|
-              if removed = @mem_cache.delete(MemKey.new(path, bidx))
-                @memory_used_bytes -= removed.data.size.to_i64
-              end
+          if pmap = @mem_by_path.delete(path)
+            if @last_mem_path == path
+              @last_mem_path = nil
+              @last_mem_map = nil
+            end
+            pmap.each_value do |removed|
+              unlink_mem_node_locked(removed)
+              @memory_used_bytes -= removed.data.size.to_i64
+              @whole_object_count -= 1 if removed.block_idx == WHOLE_OBJECT_BLOCK_IDX
             end
           end
 
-          if disk_keys = @path_disk_keys.delete(path)
-            disk_keys.each do |dkey|
-              if entry = @disk_entries.delete(dkey)
-                @disk_used_bytes -= entry.size
-                to_unlink << entry.disk_path
-              end
+          if dmap = @disk_by_path.delete(path)
+            if @last_disk_path == path
+              @last_disk_path = nil
+              @last_disk_map = nil
+            end
+            dmap.each_value do |node|
+              @disk_entries.delete(node.disk_key)
+              remove_disk_node_locked(node, to_unlink, fds_to_close, remove_from_path_map: false)
             end
           end
 
-          # Also remove a warm-start whole-object disk entry if not yet mapped in @path_disk_keys.
+          # Also remove a warm-start whole-object disk entry if not yet mapped in @disk_by_path.
           if dkey = obj_dkey
-            if entry = @disk_entries.delete(dkey)
-              @disk_used_bytes -= entry.size
-              to_unlink << entry.disk_path
+            if node = @disk_entries.delete(dkey)
+              remove_disk_node_locked(node, to_unlink, fds_to_close, remove_from_path_map: true)
             end
           end
         end
 
+        fds_to_close.each { |fd| LibC.close(fd) }
         to_unlink.each { |p| File.delete?(p) }
       end
 
       # Clears all cached entries from RAM and NVMe disk.
       def clear : Nil
         to_unlink = [] of String
+        fds_to_close = [] of Int32
         @mutex.synchronize do
           @mutation_epoch &+= 1_u64
           @head_cache.clear
-          @mem_cache.clear
-          @path_keys.clear
+          @mem_by_path.clear
+          @last_mem_path = nil
+          @last_mem_map = nil
+          @mem_head = nil
+          @mem_tail = nil
+          @whole_object_count = 0
           @in_flight_blocks.clear
           @memory_used_bytes = 0_i64
 
-          @disk_entries.each_value { |entry| to_unlink << entry.disk_path }
+          @disk_entries.each_value do |node|
+            to_unlink << node.disk_path
+            close_disk_node_fd_locked(node, fds_to_close)
+          end
           @disk_entries.clear
-          @path_disk_keys.clear
+          @disk_by_path.clear
+          @last_disk_path = nil
+          @last_disk_map = nil
+          @disk_head = nil
+          @disk_tail = nil
+          @unmapped_disk_entries = 0
           @disk_used_bytes = 0_i64
         end
+        fds_to_close.each { |fd| LibC.close(fd) }
         to_unlink.each { |p| File.delete?(p) }
       end
 
@@ -462,22 +610,119 @@ module Querious
         {true, Time.instant + @metadata_ttl}
       end
 
+      @[AlwaysInline]
+      private def alloc_bytes_uninit(size : Int32) : Bytes
+        return Bytes.empty if size <= 0
+        ptr = GC.malloc_atomic(size.to_u64).as(Pointer(UInt8))
+        Bytes.new(ptr, size)
+      end
+
+      @[AlwaysInline]
+      private def slice_from_block(block_data : Bytes, start : Int64, block_idx : Int64, bsize : Int64, length : Int64) : Bytes
+        in_block_off = (start - block_idx * bsize).to_i32
+        return Bytes.empty if in_block_off >= block_data.size
+        avail = (block_data.size - in_block_off).to_i64
+        actual_len = Math.min(length, avail).to_i32
+        block_data[in_block_off, actual_len]
+      end
+
+      @[AlwaysInline]
+      private def slice_from_two_blocks(d0 : Bytes, d1 : Bytes, start : Int64, first_block : Int64, bsize : Int64, length : Int64) : Bytes
+        in_off0 = (start - first_block * bsize).to_i32
+        return Bytes.empty if in_off0 >= d0.size
+        avail0 = d0.size - in_off0
+        take0 = Math.min(length, avail0.to_i64).to_i32
+        rem = length - take0.to_i64
+        if rem <= 0_i64 || d0.size < @block_size || d1.empty?
+          return d0[in_off0, take0]
+        end
+        take1 = Math.min(rem, d1.size.to_i64).to_i32
+        dst = alloc_bytes_uninit(take0 + take1)
+        Intrinsics.memcpy(dst.to_unsafe.as(Void*), (d0.to_unsafe + in_off0).as(Void*), take0.to_u64, false)
+        Intrinsics.memcpy((dst.to_unsafe + take0).as(Void*), d1.to_unsafe.as(Void*), take1.to_u64, false)
+        dst
+      end
+
       private def fetch_block(path : String, block_idx : Int64, immutable : Bool) : Bytes
         key = MemKey.new(path, block_idx)
         leader = false
         flight : InFlightBlock? = nil
         epoch = 0_u64
 
+        disk_hit_node : DiskNode? = nil
+        disk_hit_fd = -1
+        disk_hit_dpath = ""
+        disk_hit_size = 0_i64
+
         cached_hit : Bytes? = @mutex.synchronize do
           if @max_memory_bytes > 0_i64
-            if entry = @mem_cache.delete(key)
-              if (exp = entry.expires_at) && Time.instant >= exp
-                @memory_used_bytes -= entry.data.size.to_i64
-                remove_path_key_locked(key)
-              else
-                @mem_cache[key] = entry
-                break entry.data
+            if data = lookup_mem_locked(path, block_idx)
+              break data
+            end
+          end
+
+          if existing = @in_flight_blocks[key]?
+            flight = existing
+            break nil
+          end
+
+          if immutable && disk_enabled?
+            if dmap = disk_map_for_path_locked(path)
+              if dnode = dmap[block_idx]?
+                disk_hit_node = dnode
+                disk_hit_dpath = dnode.disk_path
+                disk_hit_size = dnode.size
+                epoch = @mutation_epoch
+                if dnode.fd >= 0 && !dnode.fd_closing
+                  dnode.fd_readers += 1
+                  disk_hit_fd = dnode.fd
+                  touch_fd_node_locked(dnode)
+                end
+                break nil
               end
+            end
+          end
+
+          f = InFlightBlock.new
+          @in_flight_blocks[key] = f
+          flight = f
+          leader = true
+          epoch = @mutation_epoch
+          nil
+        end
+
+        if cached = cached_hit
+          @cache_hits.add(1_i64)
+          return cached
+        end
+
+        if dnode = disk_hit_node
+          if disk_data = complete_mapped_disk_read(path, block_idx, dnode, disk_hit_fd, disk_hit_dpath, disk_hit_size, epoch)
+            @disk_hits.add(1_i64)
+            @cache_hits.add(1_i64)
+            return disk_data
+          end
+          return fetch_block_after_disk_miss(key, path, block_idx, immutable)
+        end
+
+        unless leader
+          data = flight.not_nil!.wait
+          @cache_hits.add(1_i64)
+          return data
+        end
+
+        complete_leader_fetch(key, path, block_idx, immutable, flight.not_nil!, epoch)
+      end
+
+      private def fetch_block_after_disk_miss(key : MemKey, path : String, block_idx : Int64, immutable : Bool) : Bytes
+        leader = false
+        flight : InFlightBlock? = nil
+        epoch = 0_u64
+
+        cached_hit : Bytes? = @mutex.synchronize do
+          if @max_memory_bytes > 0_i64
+            if data = lookup_mem_locked(path, block_idx)
+              break data
             end
           end
 
@@ -504,14 +749,22 @@ module Querious
           return data
         end
 
-        f = flight.not_nil!
+        complete_leader_fetch(key, path, block_idx, immutable, flight.not_nil!, epoch)
+      end
+
+      private def complete_leader_fetch(
+        key : MemKey,
+        path : String,
+        block_idx : Int64,
+        immutable : Bool,
+        f : InFlightBlock,
+        epoch : UInt64,
+      ) : Bytes
         begin
           if immutable && disk_enabled?
-            dkey = block_disk_key(path, block_idx)
-            if disk_data = read_disk(dkey, path)
+            if disk_data = read_disk_for_key(path, block_idx, store_in_ram_up_to: @max_memory_bytes, expected_epoch: epoch)
               @disk_hits.add(1_i64)
               @cache_hits.add(1_i64)
-              store_mem(key, disk_data, nil, expected_epoch: epoch)
               @mutex.synchronize { @in_flight_blocks.delete(key) if @in_flight_blocks[key]?.same?(f) }
               f.finish(disk_data)
               return disk_data
@@ -524,10 +777,10 @@ module Querious
           unless data.empty?
             should_cache, expires_at = expires_at_for(immutable)
             if should_cache
-              store_mem(key, copy_bytes(data), expires_at, expected_epoch: epoch)
+              store_mem(path, block_idx, copy_bytes(data), expires_at, expected_epoch: epoch)
             end
             if immutable && disk_enabled?
-              write_disk(block_disk_key(path, block_idx), path, data, expected_epoch: epoch)
+              write_disk(block_disk_key(path, block_idx), path, block_idx, data, expected_epoch: epoch)
             end
           end
 
@@ -547,11 +800,10 @@ module Querious
 
         should_cache, expires_at = expires_at_for(immutable)
         if should_cache
-          key = MemKey.new(path, WHOLE_OBJECT_BLOCK_IDX)
-          store_mem(key, copy_bytes(data), expires_at, expected_epoch: expected_epoch)
+          store_mem(path, WHOLE_OBJECT_BLOCK_IDX, copy_bytes(data), expires_at, expected_epoch: expected_epoch)
         end
         if immutable && disk_enabled?
-          write_disk(object_disk_key(path), path, data, expected_epoch: expected_epoch)
+          write_disk(object_disk_key(path), path, WHOLE_OBJECT_BLOCK_IDX, data, expected_epoch: expected_epoch)
         end
       end
 
@@ -584,51 +836,311 @@ module Querious
         end
       end
 
-      private def lookup_mem(key : MemKey) : Bytes?
-        return nil if @max_memory_bytes <= 0_i64
-        @mutex.synchronize do
-          entry = @mem_cache.delete(key)
-          return nil unless entry
-          if exp = entry.expires_at
-            if Time.instant >= exp
-              @memory_used_bytes -= entry.data.size.to_i64
-              remove_path_key_locked(key)
-              return nil
-            end
-          end
-          @mem_cache[key] = entry
-          entry.data
+      @[AlwaysInline]
+      private def mem_map_for_path_locked(path : String) : Hash(Int64, MemNode)?
+        if (lp = @last_mem_path) && (path.same?(lp) || path == lp)
+          return @last_mem_map
         end
+        if m = @mem_by_path[path]?
+          @last_mem_path = path
+          @last_mem_map = m
+          return m
+        end
+        nil
       end
 
-      private def store_mem(key : MemKey, data : Bytes, expires_at : Time::Instant?, expected_epoch : UInt64? = nil) : Nil
+      @[AlwaysInline]
+      private def disk_map_for_path_locked(path : String) : Hash(Int64, DiskNode)?
+        if (lp = @last_disk_path) && (path.same?(lp) || path == lp)
+          return @last_disk_map
+        end
+        if m = @disk_by_path[path]?
+          @last_disk_path = path
+          @last_disk_map = m
+          return m
+        end
+        nil
+      end
+
+      private def lookup_mem(path : String, block_idx : Int64) : Bytes?
+        return nil if @max_memory_bytes <= 0_i64
+        @mutex.synchronize { lookup_mem_locked(path, block_idx) }
+      end
+
+      @[AlwaysInline]
+      private def lookup_mem_locked(path : String, block_idx : Int64) : Bytes?
+        pmap = mem_map_for_path_locked(path)
+        return nil unless pmap
+        lookup_mem_in_map_locked(pmap, block_idx)
+      end
+
+      @[AlwaysInline]
+      private def lookup_mem_in_map_locked(pmap : Hash(Int64, MemNode), block_idx : Int64) : Bytes?
+        node = pmap[block_idx]?
+        return nil unless node
+        if exp = node.expires_at
+          if Time.instant >= exp
+            pmap.delete(block_idx)
+            if pmap.empty?
+              @mem_by_path.delete(node.path)
+              if @last_mem_path == node.path
+                @last_mem_path = nil
+                @last_mem_map = nil
+              end
+            end
+            unlink_mem_node_locked(node)
+            @memory_used_bytes -= node.data.size.to_i64
+            @whole_object_count -= 1 if block_idx == WHOLE_OBJECT_BLOCK_IDX
+            return nil
+          end
+        end
+        touch_mem_node_locked(node)
+        node.data
+      end
+
+      @[AlwaysInline]
+      private def touch_mem_node_locked(node : MemNode) : Nil
+        return if node.same?(@mem_tail)
+        unlink_mem_node_locked(node)
+        append_mem_node_locked(node)
+      end
+
+      @[AlwaysInline]
+      private def append_mem_node_locked(node : MemNode) : Nil
+        node.prev = @mem_tail
+        node.next = nil
+        if tail = @mem_tail
+          tail.next = node
+        else
+          @mem_head = node
+        end
+        @mem_tail = node
+      end
+
+      @[AlwaysInline]
+      private def unlink_mem_node_locked(node : MemNode) : Nil
+        prev_n = node.prev
+        next_n = node.next
+        if prev_n
+          prev_n.next = next_n
+        else
+          @mem_head = next_n
+        end
+        if next_n
+          next_n.prev = prev_n
+        else
+          @mem_tail = prev_n
+        end
+        node.prev = nil
+        node.next = nil
+      end
+
+      private def store_mem(path : String, block_idx : Int64, data : Bytes, expires_at : Time::Instant?, expected_epoch : UInt64? = nil) : Nil
         size = data.size.to_i64
         return if @max_memory_bytes <= 0_i64 || size > @max_memory_bytes
 
         @mutex.synchronize do
-          return if expected_epoch && @mutation_epoch != expected_epoch
-          if existing = @mem_cache.delete(key)
-            @memory_used_bytes -= existing.data.size.to_i64
-          end
-
-          while @memory_used_bytes + size > @max_memory_bytes && !@mem_cache.empty?
-            evicted_key, evicted_entry = @mem_cache.shift
-            @memory_used_bytes -= evicted_entry.data.size.to_i64
-            remove_path_key_locked(evicted_key)
-            @evictions.add(1_i64)
-          end
-
-          @mem_cache[key] = MemEntry.new(data, expires_at)
-          @memory_used_bytes += size
-          set = @path_keys[key.path] ||= Set(Int64).new
-          set.add(key.block_idx)
+          store_mem_locked(path, block_idx, data, expires_at, expected_epoch)
         end
       end
 
-      private def remove_path_key_locked(key : MemKey) : Nil
-        if set = @path_keys[key.path]?
-          set.delete(key.block_idx)
-          @path_keys.delete(key.path) if set.empty?
+      private def store_mem_locked(path : String, block_idx : Int64, data : Bytes, expires_at : Time::Instant?, expected_epoch : UInt64? = nil) : Nil
+        size = data.size.to_i64
+        return if @max_memory_bytes <= 0_i64 || size > @max_memory_bytes
+        return if expected_epoch && @mutation_epoch != expected_epoch
+
+        pmap = mem_map_for_path_locked(path)
+        if pmap
+          if existing = pmap[block_idx]?
+            @memory_used_bytes -= existing.data.size.to_i64
+            existing.data = data
+            existing.expires_at = expires_at
+            touch_mem_node_locked(existing)
+            while @memory_used_bytes + size > @max_memory_bytes && (head = @mem_head) && !head.same?(existing)
+              evict_mem_node_locked(head, preserve_path: path)
+            end
+            @memory_used_bytes += size
+            return
+          end
+        end
+
+        while @memory_used_bytes + size > @max_memory_bytes && (head = @mem_head)
+          evict_mem_node_locked(head, preserve_path: path)
+        end
+
+        unless pmap
+          pmap = Hash(Int64, MemNode).new
+          @mem_by_path[path] = pmap
+          @last_mem_path = path
+          @last_mem_map = pmap
+        end
+
+        node = MemNode.new(path, block_idx, data, expires_at)
+        pmap[block_idx] = node
+        append_mem_node_locked(node)
+        @memory_used_bytes += size
+        @whole_object_count += 1 if block_idx == WHOLE_OBJECT_BLOCK_IDX
+      end
+
+      private def evict_mem_node_locked(node : MemNode, preserve_path : String? = nil) : Nil
+        epath = node.path
+        if pmap = mem_map_for_path_locked(epath)
+          pmap.delete(node.block_idx)
+          if pmap.empty? && epath != preserve_path
+            @mem_by_path.delete(epath)
+            if @last_mem_path == epath
+              @last_mem_path = nil
+              @last_mem_map = nil
+            end
+          end
+        end
+        unlink_mem_node_locked(node)
+        @memory_used_bytes -= node.data.size.to_i64
+        @whole_object_count -= 1 if node.block_idx == WHOLE_OBJECT_BLOCK_IDX
+        @evictions.add(1_i64)
+      end
+
+      # --- Disk LRU & FD LRU helpers (must be called under `@mutex`) ---
+
+      @[AlwaysInline]
+      private def touch_disk_node_locked(node : DiskNode) : Nil
+        return if node.same?(@disk_tail)
+        unlink_disk_node_locked(node)
+        append_disk_node_locked(node)
+      end
+
+      @[AlwaysInline]
+      private def append_disk_node_locked(node : DiskNode) : Nil
+        node.prev = @disk_tail
+        node.next = nil
+        if tail = @disk_tail
+          tail.next = node
+        else
+          @disk_head = node
+        end
+        @disk_tail = node
+      end
+
+      @[AlwaysInline]
+      private def unlink_disk_node_locked(node : DiskNode) : Nil
+        prev_n = node.prev
+        next_n = node.next
+        if prev_n
+          prev_n.next = next_n
+        else
+          @disk_head = next_n
+        end
+        if next_n
+          next_n.prev = prev_n
+        else
+          @disk_tail = prev_n
+        end
+        node.prev = nil
+        node.next = nil
+      end
+
+      @[AlwaysInline]
+      private def touch_fd_node_locked(node : DiskNode) : Nil
+        return if node.same?(@fd_tail)
+        unlink_fd_node_locked(node)
+        append_fd_node_locked(node)
+      end
+
+      @[AlwaysInline]
+      private def append_fd_node_locked(node : DiskNode) : Nil
+        node.fd_prev = @fd_tail
+        node.fd_next = nil
+        if tail = @fd_tail
+          tail.fd_next = node
+        else
+          @fd_head = node
+        end
+        @fd_tail = node
+      end
+
+      @[AlwaysInline]
+      private def unlink_fd_node_locked(node : DiskNode) : Nil
+        prev_n = node.fd_prev
+        next_n = node.fd_next
+        if prev_n
+          prev_n.fd_next = next_n
+        else
+          @fd_head = next_n
+        end
+        if next_n
+          next_n.fd_prev = prev_n
+        else
+          @fd_tail = prev_n
+        end
+        node.fd_prev = nil
+        node.fd_next = nil
+      end
+
+      private def attach_fd_locked(node : DiskNode, fd : Int32, fds_to_close : Array(Int32)) : Bool
+        if node.fd >= 0 || node.fd_closing
+          return false
+        end
+
+        while @open_fd_count >= DEFAULT_MAX_OPEN_DISK_FDS
+          victim = @fd_head
+          while victim && victim.fd_readers > 0
+            victim = victim.fd_next
+          end
+          break unless victim
+          vfd = victim.fd
+          victim.fd = -1
+          unlink_fd_node_locked(victim)
+          @open_fd_count -= 1
+          fds_to_close << vfd if vfd >= 0
+        end
+
+        if @open_fd_count >= DEFAULT_MAX_OPEN_DISK_FDS
+          return false
+        end
+
+        node.fd = fd
+        append_fd_node_locked(node)
+        @open_fd_count += 1
+        true
+      end
+
+      private def close_disk_node_fd_locked(node : DiskNode, fds_to_close : Array(Int32)) : Nil
+        node.fd_closing = true
+        if node.fd >= 0
+          unlink_fd_node_locked(node)
+          @open_fd_count -= 1
+          if node.fd_readers == 0
+            fds_to_close << node.fd
+            node.fd = -1
+          end
+        end
+      end
+
+      private def remove_disk_node_locked(
+        node : DiskNode,
+        to_unlink : Array(String),
+        fds_to_close : Array(Int32),
+        remove_from_path_map : Bool = true,
+      ) : Nil
+        unlink_disk_node_locked(node)
+        @disk_used_bytes -= node.size
+        to_unlink << node.disk_path
+        close_disk_node_fd_locked(node, fds_to_close)
+        if (p = node.path) && (bidx = node.block_idx)
+          if remove_from_path_map
+            if dmap = @disk_by_path[p]?
+              dmap.delete(bidx)
+              if dmap.empty?
+                @disk_by_path.delete(p)
+                if @last_disk_path == p
+                  @last_disk_path = nil
+                  @last_disk_map = nil
+                end
+              end
+            end
+          end
+        elsif node.path.nil?
+          @unmapped_disk_entries -= 1 if @unmapped_disk_entries > 0
         end
       end
 
@@ -671,59 +1183,194 @@ module Querious
         # Oldest modified first (LRU head) -> newest last (MRU tail).
         discovered.sort_by!(&.[0])
         to_unlink = [] of String
+        fds_to_close = [] of Int32
 
         @mutex.synchronize do
           discovered.each do |_, dkey, full, sz|
-            @disk_entries[dkey] = DiskEntry.new(nil, full, sz)
+            node = DiskNode.new(dkey, nil, nil, full, sz)
+            @disk_entries[dkey] = node
+            append_disk_node_locked(node)
             @disk_used_bytes += sz
+            @unmapped_disk_entries += 1
           end
 
-          while @disk_used_bytes > @max_disk_bytes && !@disk_entries.empty?
-            _, evicted = @disk_entries.shift
-            @disk_used_bytes -= evicted.size
-            to_unlink << evicted.disk_path
+          while @disk_used_bytes > @max_disk_bytes && (head = @disk_head)
+            @disk_entries.delete(head.disk_key)
+            remove_disk_node_locked(head, to_unlink, fds_to_close, remove_from_path_map: true)
             @evictions.add(1_i64)
           end
         end
 
+        fds_to_close.each { |fd| LibC.close(fd) }
         to_unlink.each { |p| File.delete?(p) }
       end
 
-      private def read_disk(disk_key : String, path : String) : Bytes?
-        dpath = @mutex.synchronize do
-          if entry = @disk_entries[disk_key]?
-            entry.disk_path
-          else
-            nil
+      private def pread_exact(fd : Int32, dst : Bytes) : Bool
+        total = 0
+        target = dst.size
+        ptr = dst.to_unsafe
+        while total < target
+          n = LibC.pread(fd, (ptr + total).as(Void*), (target - total).to_u64, total.to_i64)
+          if n < 0
+            next if Errno.value == Errno::EINTR
+            return false
+          end
+          return false if n == 0
+          total += n.to_i32
+        end
+        true
+      end
+
+      # Completes a mapped NVMe disk hit (started under Lock #1): performs `pread`
+      # outside the lock, then in a single Lock #2 updates disk LRU, attaches/releases
+      # the cached FD, and promotes the block into RAM.
+      private def complete_mapped_disk_read(
+        path : String,
+        block_idx : Int64,
+        node : DiskNode,
+        pinned_fd : Int32,
+        dpath : String,
+        expected_size : Int64,
+        epoch : UInt64,
+        store_in_ram_up_to : Int64 = @max_memory_bytes,
+      ) : Bytes?
+        buf = alloc_bytes_uninit(expected_size.to_i32)
+        opened_fd = -1
+        ok = false
+
+        if pinned_fd >= 0
+          ok = pread_exact(pinned_fd, buf)
+        else
+          opened_fd = LibC.open(dpath.to_unsafe, LibC::O_RDONLY | LibC::O_CLOEXEC)
+          if opened_fd >= 0
+            ok = pread_exact(opened_fd, buf)
           end
         end
-        return nil unless dpath
 
-        data = begin
-          File.read(dpath).to_slice
-        rescue File::NotFoundError | IO::Error
+        fds_to_close = [] of Int32
+        unless ok
+          fds_to_close << opened_fd if opened_fd >= 0
           @mutex.synchronize do
-            if removed = @disk_entries.delete(disk_key)
-              @disk_used_bytes -= removed.size
-              remove_disk_path_key_locked(removed.path, disk_key)
+            if pinned_fd >= 0
+              node.fd_readers -= 1
+              if node.fd_closing && node.fd_readers == 0 && node.fd >= 0
+                fds_to_close << node.fd
+                node.fd = -1
+              end
+            end
+            if @disk_entries[node.disk_key]?.same?(node)
+              @disk_entries.delete(node.disk_key)
+              dummy_unlink = [] of String
+              remove_disk_node_locked(node, dummy_unlink, fds_to_close, remove_from_path_map: true)
             end
           end
+          fds_to_close.each { |fd| LibC.close(fd) }
           return nil
         end
 
         @mutex.synchronize do
-          if entry = @disk_entries.delete(disk_key)
-            updated = entry.path ? entry : DiskEntry.new(path, entry.disk_path, entry.size)
-            @disk_entries[disk_key] = updated
-            set = @path_disk_keys[path] ||= Set(String).new
-            set.add(disk_key)
+          if pinned_fd >= 0
+            node.fd_readers -= 1
+            if node.fd_closing && node.fd_readers == 0 && node.fd >= 0
+              fds_to_close << node.fd
+              node.fd = -1
+            end
+          elsif opened_fd >= 0
+            if @disk_entries[node.disk_key]?.same?(node) && @mutation_epoch == epoch
+              unless attach_fd_locked(node, opened_fd, fds_to_close)
+                fds_to_close << opened_fd
+              end
+            else
+              fds_to_close << opened_fd
+            end
+          end
+
+          if @disk_entries[node.disk_key]?.same?(node)
+            touch_disk_node_locked(node)
+          end
+
+          if expected_size <= store_in_ram_up_to
+            store_mem_locked(path, block_idx, buf, nil, expected_epoch: epoch)
           end
         end
 
-        data
+        fds_to_close.each { |fd| LibC.close(fd) } unless fds_to_close.empty?
+        buf
       end
 
-      private def write_disk(disk_key : String, path : String, data : Bytes, expected_epoch : UInt64? = nil) : Nil
+      # Looks up a disk cache entry by `(path, block_idx)` first (zero SHA-256), falling back
+      # to SHA-256 lookup only if unmapped warm-start entries exist on disk.
+      private def read_disk_for_key(
+        path : String,
+        block_idx : Int64,
+        store_in_ram_up_to : Int64,
+        expected_epoch : UInt64,
+      ) : Bytes?
+        node : DiskNode? = nil
+        pinned_fd = -1
+        dpath = ""
+        expected_size = 0_i64
+        has_unmapped = false
+
+        @mutex.synchronize do
+          if dmap = disk_map_for_path_locked(path)
+            if found = dmap[block_idx]?
+              node = found
+              dpath = found.disk_path
+              expected_size = found.size
+              if found.fd >= 0 && !found.fd_closing
+                found.fd_readers += 1
+                pinned_fd = found.fd
+                touch_fd_node_locked(found)
+              end
+            end
+          end
+          has_unmapped = @unmapped_disk_entries > 0 if node.nil?
+        end
+
+        if found = node
+          return complete_mapped_disk_read(path, block_idx, found, pinned_fd, dpath, expected_size, expected_epoch, store_in_ram_up_to: store_in_ram_up_to)
+        end
+
+        return nil unless has_unmapped
+
+        # Warm-start path: compute deterministic SHA-256 key outside mutex and map it once.
+        dkey = block_idx == WHOLE_OBJECT_BLOCK_IDX ? object_disk_key(path) : block_disk_key(path, block_idx)
+        @mutex.synchronize do
+          if found = @disk_entries[dkey]?
+            if found.path.nil?
+              found.path = path
+              found.block_idx = block_idx
+              dmap = @disk_by_path[path] ||= Hash(Int64, DiskNode).new
+              dmap[block_idx] = found
+              @last_disk_path = path
+              @last_disk_map = dmap
+              @unmapped_disk_entries -= 1 if @unmapped_disk_entries > 0
+            end
+            node = found
+            dpath = found.disk_path
+            expected_size = found.size
+            if found.fd >= 0 && !found.fd_closing
+              found.fd_readers += 1
+              pinned_fd = found.fd
+              touch_fd_node_locked(found)
+            end
+          end
+        end
+
+        if found = node
+          return complete_mapped_disk_read(path, block_idx, found, pinned_fd, dpath, expected_size, expected_epoch, store_in_ram_up_to: store_in_ram_up_to)
+        end
+        nil
+      end
+
+      private def write_disk(
+        disk_key : String,
+        path : String,
+        block_idx : Int64,
+        data : Bytes,
+        expected_epoch : UInt64? = nil,
+      ) : Nil
         size = data.size.to_i64
         return if size > @max_disk_bytes || !disk_enabled?
 
@@ -750,6 +1397,7 @@ module Querious
         end
 
         to_unlink = [] of String
+        fds_to_close = [] of Int32
         stale = false
         @mutex.synchronize do
           if @mutation_epoch != epoch
@@ -763,25 +1411,29 @@ module Querious
 
             unless stale
               if existing = @disk_entries.delete(disk_key)
-                @disk_used_bytes -= existing.size
-                remove_disk_path_key_locked(existing.path, disk_key)
+                dummy_unlink = [] of String
+                remove_disk_node_locked(existing, dummy_unlink, fds_to_close, remove_from_path_map: true)
               end
 
-              while @disk_used_bytes + size > @max_disk_bytes && !@disk_entries.empty?
-                evicted_key, evicted_entry = @disk_entries.shift
-                @disk_used_bytes -= evicted_entry.size
-                remove_disk_path_key_locked(evicted_entry.path, evicted_key)
-                to_unlink << evicted_entry.disk_path
+              while @disk_used_bytes + size > @max_disk_bytes && (head = @disk_head)
+                @disk_entries.delete(head.disk_key)
+                remove_disk_node_locked(head, to_unlink, fds_to_close, remove_from_path_map: true)
                 @evictions.add(1_i64)
               end
 
-              @disk_entries[disk_key] = DiskEntry.new(path, dpath, size)
+              node = DiskNode.new(disk_key, path, block_idx, dpath, size)
+              @disk_entries[disk_key] = node
+              dmap = @disk_by_path[path] ||= Hash(Int64, DiskNode).new
+              dmap[block_idx] = node
+              @last_disk_path = path
+              @last_disk_map = dmap
+              append_disk_node_locked(node)
               @disk_used_bytes += size
-              set = @path_disk_keys[path] ||= Set(String).new
-              set.add(disk_key)
             end
           end
         end
+
+        fds_to_close.each { |fd| LibC.close(fd) }
 
         if stale
           File.delete?(tmp)
@@ -791,18 +1443,11 @@ module Querious
         to_unlink.each { |p| File.delete?(p) }
       end
 
-      private def remove_disk_path_key_locked(path : String?, disk_key : String) : Nil
-        return unless path
-        if set = @path_disk_keys[path]?
-          set.delete(disk_key)
-          @path_disk_keys.delete(path) if set.empty?
-        end
-      end
-
+      @[AlwaysInline]
       private def copy_bytes(slice : Bytes) : Bytes
         return Bytes.empty if slice.empty?
-        copy = Bytes.new(slice.size)
-        slice.copy_to(copy)
+        copy = alloc_bytes_uninit(slice.size)
+        Intrinsics.memcpy(copy.to_unsafe.as(Void*), slice.to_unsafe.as(Void*), slice.size.to_u64, false)
         copy
       end
     end

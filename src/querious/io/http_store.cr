@@ -18,13 +18,13 @@ module Querious
     class HttpObjectStore
       include ObjectStore
 
-      DEFAULT_MAX_RETRIES     = 3
-      DEFAULT_BASE_BACKOFF_MS = 50
+      DEFAULT_MAX_RETRIES     =         3
+      DEFAULT_BASE_BACKOFF_MS =        50
       DEFAULT_MAX_BACKOFF_MS  = 5_000_i64
       DEFAULT_CONNECT_TIMEOUT = 10.seconds
       DEFAULT_READ_TIMEOUT    = 30.seconds
       DEFAULT_WRITE_TIMEOUT   = 30.seconds
-      DEFAULT_MAX_REDIRECTS   = 5
+      DEFAULT_MAX_REDIRECTS   =  5
       DEFAULT_MAX_POOL_SIZE   = 16
 
       RETRIABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}

@@ -26,10 +26,10 @@ module Querious
     class CachingObjectStore
       include ObjectStore
 
-      DEFAULT_BLOCK_SIZE             = 256 * 1024                  # 256 KiB
-      DEFAULT_MAX_MEMORY_BYTES       = 256_i64 * 1024 * 1024       # 256 MiB
-      DEFAULT_MAX_OBJECT_CACHE_BYTES = 4_i64 * 1024 * 1024         # 4 MiB
-      DEFAULT_MAX_DISK_BYTES         = 4_i64 * 1024 * 1024 * 1024  # 4 GiB
+      DEFAULT_BLOCK_SIZE             = 256 * 1024                 # 256 KiB
+      DEFAULT_MAX_MEMORY_BYTES       = 256_i64 * 1024 * 1024      # 256 MiB
+      DEFAULT_MAX_OBJECT_CACHE_BYTES = 4_i64 * 1024 * 1024        # 4 MiB
+      DEFAULT_MAX_DISK_BYTES         = 4_i64 * 1024 * 1024 * 1024 # 4 GiB
       DEFAULT_MAX_HEAD_ENTRIES       = 16_384
       DEFAULT_METADATA_TTL           = 2.seconds
       DEFAULT_MAX_OPEN_DISK_FDS      = 128

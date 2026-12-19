@@ -1,6 +1,6 @@
 require "json"
 require "file_utils"
-require "../src/querious-object-store"
+require "../src/object-store"
 
 struct BenchResult
   include JSON::Serializable
@@ -101,11 +101,11 @@ sink = 0_i64
 
 # --- 1. caching_store_ram_hit_10k ---
 begin
-  backing = Querious::IOStore::MemoryObjectStore.new
+  backing = ObjectStore::MemoryObjectStore.new
   payload_1mb = Bytes.new(1024 * 1024) { |i| ((i * 31 + 7) & 0xFF).to_u8 }
   backing.put("warehouse/part-0001.parquet", payload_1mb)
 
-  ram_cache = Querious::IOStore::CachingObjectStore.new(
+  ram_cache = ObjectStore::CachingObjectStore.new(
     backing,
     block_size: 4096,
     max_memory_bytes: 4_i64 * 1024 * 1024,
@@ -132,14 +132,14 @@ end
 # --- 2. caching_store_disk_hit_1k ---
 disk_dir = File.tempname("querious_objstore_bench_nvme")
 begin
-  backing = Querious::IOStore::MemoryObjectStore.new
+  backing = ObjectStore::MemoryObjectStore.new
   num_blocks = 64
   block_size = 4096
   payload_256k = Bytes.new(num_blocks * block_size) { |i| ((i * 19 + 3) & 0xFF).to_u8 }
   backing.put("warehouse/cold-seg.vortex", payload_256k)
 
   # RAM holds only 1 block (4 KiB), NVMe disk tier holds all 64 blocks (256 KiB)
-  disk_cache = Querious::IOStore::CachingObjectStore.new(
+  disk_cache = ObjectStore::CachingObjectStore.new(
     backing,
     block_size: block_size,
     max_memory_bytes: block_size.to_i64,
@@ -171,14 +171,14 @@ end
 # --- 3. range_read_io_sequential_4mb ---
 begin
   size_4mb = 4 * 1024 * 1024
-  backing = Querious::IOStore::MemoryObjectStore.new
+  backing = ObjectStore::MemoryObjectStore.new
   payload_4mb = Bytes.new(size_4mb) { |i| ((i * 29 + 11) & 0xFF).to_u8 }
   backing.put("warehouse/large-4mb.parquet", payload_4mb)
 
   buf = Bytes.new(16 * 1024)
 
   results << run_bench("range_read_io_sequential_4mb", size_4mb.to_i64, "bytes/s", warmup: 2, iterations: 15) do
-    io = Querious::IOStore::RangeReadIO.new(
+    io = ObjectStore::RangeReadIO.new(
       backing,
       "warehouse/large-4mb.parquet",
       chunk_size: 64 * 1024,
@@ -200,4 +200,4 @@ begin
 end
 
 raise "Unexpected sink" if sink == -1_i64
-emit_report(BenchReport.new("querious-object-store", results), json_mode)
+emit_report(BenchReport.new("object-store", results), json_mode)

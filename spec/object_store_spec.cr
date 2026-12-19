@@ -3,16 +3,16 @@ require "http/server"
 require "file_utils"
 
 private class CountingObjectStore
-  include Querious::IOStore::ObjectStore
+  include ObjectStore
 
-  getter inner : Querious::IOStore::MemoryObjectStore
+  getter inner : ObjectStore::MemoryObjectStore
   getter get_calls : Int32 = 0
   getter get_range_calls : Int32 = 0
   getter head_size_calls : Int32 = 0
   getter exists_calls : Int32 = 0
   getter requested_ranges : Array({Int64, Int64}) = [] of {Int64, Int64}
 
-  def initialize(@inner : Querious::IOStore::MemoryObjectStore = Querious::IOStore::MemoryObjectStore.new)
+  def initialize(@inner : ObjectStore::MemoryObjectStore = ObjectStore::MemoryObjectStore.new)
   end
 
   def get(path : String) : Bytes
@@ -51,35 +51,33 @@ end
 
 describe "ObjectStore Range & Head Operations" do
   it "supports get_range and head_size on MemoryObjectStore and LocalObjectStore" do
-    with_checked_pool do |_pool|
-      payload = "0123456789ABCDEF".to_slice
+    payload = "0123456789ABCDEF".to_slice
 
-      mem = Querious::IOStore::MemoryObjectStore.new
-      mem.put("data.bin", payload)
-      mem.head_size("data.bin").should eq(16_i64)
-      String.new(mem.get_range("data.bin", 4_i64, 6_i64)).should eq("456789")
-      String.new(mem.get_range("data.bin", 12_i64, 100_i64)).should eq("CDEF")
-      mem.get_range("data.bin", 100_i64, 5_i64).should eq(Bytes.empty)
-      mem.get_range("data.bin", 0_i64, 0_i64).should eq(Bytes.empty)
+    mem = ObjectStore::MemoryObjectStore.new
+    mem.put("data.bin", payload)
+    mem.head_size("data.bin").should eq(16_i64)
+    String.new(mem.get_range("data.bin", 4_i64, 6_i64)).should eq("456789")
+    String.new(mem.get_range("data.bin", 12_i64, 100_i64)).should eq("CDEF")
+    mem.get_range("data.bin", 100_i64, 5_i64).should eq(Bytes.empty)
+    mem.get_range("data.bin", 0_i64, 0_i64).should eq(Bytes.empty)
 
-      tmp_dir = File.tempname("querious_local_store")
-      Dir.mkdir_p(tmp_dir)
-      begin
-        local = Querious::IOStore::LocalObjectStore.new(tmp_dir)
-        local.put("sub/data.bin", payload)
-        local.head_size("sub/data.bin").should eq(16_i64)
-        String.new(local.get_range("sub/data.bin", 2_i64, 5_i64)).should eq("23456")
-        String.new(local.get_range("sub/data.bin", 14_i64, 10_i64)).should eq("EF")
-        local.get_range("sub/data.bin", 50_i64, 5_i64).should eq(Bytes.empty)
-      ensure
-        FileUtils.rm_rf(tmp_dir)
-      end
+    tmp_dir = File.tempname("querious_local_store")
+    Dir.mkdir_p(tmp_dir)
+    begin
+      local = ObjectStore::LocalObjectStore.new(tmp_dir)
+      local.put("sub/data.bin", payload)
+      local.head_size("sub/data.bin").should eq(16_i64)
+      String.new(local.get_range("sub/data.bin", 2_i64, 5_i64)).should eq("23456")
+      String.new(local.get_range("sub/data.bin", 14_i64, 10_i64)).should eq("EF")
+      local.get_range("sub/data.bin", 50_i64, 5_i64).should eq(Bytes.empty)
+    ensure
+      FileUtils.rm_rf(tmp_dir)
     end
   end
 
-  it "defines PreconditionFailedError as a subclass of Querious::Error and Exception" do
-    err = Querious::IOStore::PreconditionFailedError.new("already exists")
-    err.should be_a(Querious::Error)
+  it "defines PreconditionFailedError as a subclass of ObjectStore::Error and Exception" do
+    err = ObjectStore::PreconditionFailedError.new("already exists")
+    err.should be_a(ObjectStore::Error)
     err.should be_a(Exception)
     err.message.should eq("already exists")
   end
@@ -87,8 +85,8 @@ end
 
 describe "MemoryObjectStore CAS & batch delete" do
   it "supports atomic put_if_absent and delete_many" do
-    store = Querious::IOStore::InMemoryObjectStore.new
-    store.should be_a(Querious::IOStore::MemoryObjectStore)
+    store = ObjectStore::InMemoryObjectStore.new
+    store.should be_a(ObjectStore::MemoryObjectStore)
 
     store.put_if_absent("manifest/0001.json", "v1".to_slice).should be_true
     store.put_if_absent("manifest/0001.json", "v2".to_slice).should be_false
@@ -108,7 +106,7 @@ describe "MemoryObjectStore CAS & batch delete" do
   end
 
   it "allows only one winner under concurrent put_if_absent" do
-    store = Querious::IOStore::MemoryObjectStore.new
+    store = ObjectStore::MemoryObjectStore.new
     ch = Channel({Int32, Bool}).new(16)
     16.times do |i|
       spawn do
@@ -133,7 +131,7 @@ describe "LocalObjectStore Durability & Atomic CAS" do
     tmp_dir = File.tempname("querious_local_durable")
     Dir.mkdir_p(tmp_dir)
     begin
-      local = Querious::IOStore::LocalObjectStore.new(tmp_dir)
+      local = ObjectStore::LocalObjectStore.new(tmp_dir)
       local.durable?.should be_true
 
       local.put("manifests/0001.json", "first-version".to_slice)
@@ -163,7 +161,7 @@ describe "LocalObjectStore Durability & Atomic CAS" do
     tmp_dir = File.tempname("querious_local_cas")
     Dir.mkdir_p(tmp_dir)
     begin
-      local = Querious::IOStore::LocalObjectStore.new(tmp_dir, durable: true)
+      local = ObjectStore::LocalObjectStore.new(tmp_dir, durable: true)
       local.put_if_absent("locks/leader", "node-a".to_slice).should be_true
       local.put_if_absent("locks/leader", "node-b".to_slice).should be_false
       String.new(local.get("locks/leader")).should eq("node-a")
@@ -199,7 +197,7 @@ describe "LocalObjectStore Durability & Atomic CAS" do
     tmp_dir = File.tempname("querious_local_jail")
     Dir.mkdir_p(tmp_dir)
     begin
-      local = Querious::IOStore::LocalObjectStore.new(tmp_dir)
+      local = ObjectStore::LocalObjectStore.new(tmp_dir)
 
       # Valid relative and nested paths (including double-dot inside filenames)
       local.put("sub/file..name.bin", "ok".to_slice)
@@ -238,7 +236,7 @@ describe "LocalObjectStore Durability & Atomic CAS" do
   end
 end
 
-describe Querious::IOStore::RangeReadIO do
+describe ObjectStore::RangeReadIO do
   it "seeks to footers and reads ranges with LRU chunk caching without calling get()" do
     backing = CountingObjectStore.new
     # 10 KiB payload with deterministic bytes
@@ -251,7 +249,7 @@ describe Querious::IOStore::RangeReadIO do
 
     backing.put("table.parquet", payload)
 
-    io = Querious::IOStore::RangeReadIO.new(
+    io = ObjectStore::RangeReadIO.new(
       backing,
       "table.parquet",
       chunk_size: 1024,
@@ -350,146 +348,144 @@ describe Querious::IOStore::RangeReadIO do
   end
 end
 
-describe Querious::IOStore::HttpObjectStore do
+describe ObjectStore::HttpObjectStore do
   it "performs put, put_if_absent, get, get_range, open_read (RangeReadIO), head_size, exists?, list, delete, and delete_many over HTTP" do
-    with_checked_pool do |_pool|
-      objects = {} of String => Bytes
-      observed_ranges = [] of String
-      observed_auth = [] of String
-      full_gets = [] of String
+    objects = {} of String => Bytes
+    observed_ranges = [] of String
+    observed_auth = [] of String
+    full_gets = [] of String
 
-      server = HTTP::Server.new do |ctx|
-        if tok = ctx.request.headers["X-Custom-Token"]?
-          observed_auth << tok
+    server = HTTP::Server.new do |ctx|
+      if tok = ctx.request.headers["X-Custom-Token"]?
+        observed_auth << tok
+      end
+      key = ctx.request.path.lstrip('/')
+
+      case ctx.request.method
+      when "PUT"
+        body = ctx.request.body.try(&.getb_to_end) || Bytes.empty
+        if ctx.request.headers["If-None-Match"]? == "*" && objects.has_key?(key)
+          ctx.response.status_code = 412
+          ctx.response.print("PreconditionFailed")
+        else
+          objects[key] = body
+          ctx.response.status_code = 200
         end
-        key = ctx.request.path.lstrip('/')
-
-        case ctx.request.method
-        when "PUT"
-          body = ctx.request.body.try(&.getb_to_end) || Bytes.empty
-          if ctx.request.headers["If-None-Match"]? == "*" && objects.has_key?(key)
-            ctx.response.status_code = 412
-            ctx.response.print("PreconditionFailed")
-          else
-            objects[key] = body
-            ctx.response.status_code = 200
-          end
-        when "HEAD"
-          if data = objects[key]?
-            ctx.response.headers["Content-Length"] = data.size.to_s
-            ctx.response.status_code = 200
-          else
-            ctx.response.status_code = 404
-          end
-        when "GET"
-          if key.empty?
-            ctx.response.headers["Content-Type"] = "application/json"
-            ctx.response.print(objects.keys.sort!.to_json)
-          elsif data = objects[key]?
-            if range = ctx.request.headers["Range"]?
-              observed_ranges << range
-              if key == "no-range.bin"
-                # Simulate a server ignoring Range header and returning 200 OK
-                ctx.response.status_code = 200
-                ctx.response.write(data)
-              elsif range =~ /\Abytes=(\d+)-(\d+)\z/
-                s = $1.to_i
-                e = Math.min($2.to_i, data.size - 1)
-                if s >= data.size
-                  ctx.response.status_code = 416
-                else
-                  ctx.response.status_code = 206
-                  ctx.response.headers["Content-Range"] = "bytes #{s}-#{e}/#{data.size}"
-                  ctx.response.write(data[s..e])
-                end
-              end
-            else
-              full_gets << key
+      when "HEAD"
+        if data = objects[key]?
+          ctx.response.headers["Content-Length"] = data.size.to_s
+          ctx.response.status_code = 200
+        else
+          ctx.response.status_code = 404
+        end
+      when "GET"
+        if key.empty?
+          ctx.response.headers["Content-Type"] = "application/json"
+          ctx.response.print(objects.keys.sort!.to_json)
+        elsif data = objects[key]?
+          if range = ctx.request.headers["Range"]?
+            observed_ranges << range
+            if key == "no-range.bin"
+              # Simulate a server ignoring Range header and returning 200 OK
               ctx.response.status_code = 200
               ctx.response.write(data)
+            elsif range =~ /\Abytes=(\d+)-(\d+)\z/
+              s = $1.to_i
+              e = Math.min($2.to_i, data.size - 1)
+              if s >= data.size
+                ctx.response.status_code = 416
+              else
+                ctx.response.status_code = 206
+                ctx.response.headers["Content-Range"] = "bytes #{s}-#{e}/#{data.size}"
+                ctx.response.write(data[s..e])
+              end
             end
           else
-            ctx.response.status_code = 404
+            full_gets << key
+            ctx.response.status_code = 200
+            ctx.response.write(data)
           end
-        when "DELETE"
-          objects.delete(key)
-          ctx.response.status_code = 204
         else
-          ctx.response.status_code = 405
+          ctx.response.status_code = 404
         end
+      when "DELETE"
+        objects.delete(key)
+        ctx.response.status_code = 204
+      else
+        ctx.response.status_code = 405
       end
+    end
 
-      addr = server.bind_tcp("127.0.0.1", 0)
-      done = Channel(Nil).new(1)
-      spawn do
-        begin
-          server.listen
-        rescue IO::Error
-        ensure
-          done.send(nil)
-        end
-      end
-
+    addr = server.bind_tcp("127.0.0.1", 0)
+    done = Channel(Nil).new(1)
+    spawn do
       begin
-        store = Querious::IOStore::HttpObjectStore.new(
-          "http://127.0.0.1:#{addr.port}",
-          HTTP::Headers{"X-Custom-Token" => "tok-42"},
-        )
-
-        store.exists?("hello.txt").should be_false
-        store.put("hello.txt", "Hello, Querious HTTP!".to_slice)
-        store.exists?("hello.txt").should be_true
-        store.head_size("hello.txt").should eq(21_i64)
-        String.new(store.get("hello.txt")).should eq("Hello, Querious HTTP!")
-
-        # Conditional put_if_absent
-        store.put_if_absent("cas.txt", "first".to_slice).should be_true
-        store.put_if_absent("cas.txt", "second".to_slice).should be_false
-        String.new(store.get("cas.txt")).should eq("first")
-
-        # Streaming open_read uses RangeReadIO without issuing a full GET
-        full_gets.clear
-        store.open_read("hello.txt") do |io|
-          io.should be_a(Querious::IOStore::RangeReadIO)
-          io.seek(-5, IO::Seek::End)
-          buf = Bytes.new(5)
-          io.read_fully(buf)
-          String.new(buf).should eq("HTTP!")
-        end
-        full_gets.should be_empty
-
-        # Range read with 206 Partial Content
-        partial = store.get_range("hello.txt", 7_i64, 8_i64)
-        String.new(partial).should eq("Querious")
-        observed_ranges.should contain("bytes=7-14")
-
-        # Range read with 200 OK fallback slicing
-        store.put("no-range.bin", "ABCDEFGHIJ".to_slice)
-        fallback = store.get_range("no-range.bin", 3_i64, 4_i64)
-        String.new(fallback).should eq("DEFG")
-
-        # Listing and deletion
-        store.list.should eq(["cas.txt", "hello.txt", "no-range.bin"])
-        store.list("hello").should eq(["hello.txt"])
-        store.delete("hello.txt")
-        store.exists?("hello.txt").should be_false
-        store.delete_many(["cas.txt", "no-range.bin"]).should eq(2)
-        store.list.should be_empty
-
-        observed_auth.should_not be_empty
-        observed_auth.all? { |t| t == "tok-42" }.should be_true
+        server.listen
+      rescue IO::Error
       ensure
-        server.close
-        done.receive
+        done.send(nil)
       end
+    end
+
+    begin
+      store = ObjectStore::HttpObjectStore.new(
+        "http://127.0.0.1:#{addr.port}",
+        HTTP::Headers{"X-Custom-Token" => "tok-42"},
+      )
+
+      store.exists?("hello.txt").should be_false
+      store.put("hello.txt", "Hello, Querious HTTP!".to_slice)
+      store.exists?("hello.txt").should be_true
+      store.head_size("hello.txt").should eq(21_i64)
+      String.new(store.get("hello.txt")).should eq("Hello, Querious HTTP!")
+
+      # Conditional put_if_absent
+      store.put_if_absent("cas.txt", "first".to_slice).should be_true
+      store.put_if_absent("cas.txt", "second".to_slice).should be_false
+      String.new(store.get("cas.txt")).should eq("first")
+
+      # Streaming open_read uses RangeReadIO without issuing a full GET
+      full_gets.clear
+      store.open_read("hello.txt") do |io|
+        io.should be_a(ObjectStore::RangeReadIO)
+        io.seek(-5, IO::Seek::End)
+        buf = Bytes.new(5)
+        io.read_fully(buf)
+        String.new(buf).should eq("HTTP!")
+      end
+      full_gets.should be_empty
+
+      # Range read with 206 Partial Content
+      partial = store.get_range("hello.txt", 7_i64, 8_i64)
+      String.new(partial).should eq("Querious")
+      observed_ranges.should contain("bytes=7-14")
+
+      # Range read with 200 OK fallback slicing
+      store.put("no-range.bin", "ABCDEFGHIJ".to_slice)
+      fallback = store.get_range("no-range.bin", 3_i64, 4_i64)
+      String.new(fallback).should eq("DEFG")
+
+      # Listing and deletion
+      store.list.should eq(["cas.txt", "hello.txt", "no-range.bin"])
+      store.list("hello").should eq(["hello.txt"])
+      store.delete("hello.txt")
+      store.exists?("hello.txt").should be_false
+      store.delete_many(["cas.txt", "no-range.bin"]).should eq(2)
+      store.list.should be_empty
+
+      observed_auth.should_not be_empty
+      observed_auth.all? { |t| t == "tok-42" }.should be_true
+    ensure
+      server.close
+      done.receive
     end
   end
 end
 
 describe "ObjectStore#get_if_exists & NotFoundError" do
   it "fetches or returns nil in a single RPC without calling exists? across stores" do
-    err = Querious::IOStore::NotFoundError.new("missing")
-    err.should be_a(Querious::Error)
+    err = ObjectStore::NotFoundError.new("missing")
+    err.should be_a(ObjectStore::Error)
 
     # 1. Default ObjectStore#get_if_exists via CountingObjectStore (single get, zero exists?)
     counting = CountingObjectStore.new
@@ -503,9 +499,9 @@ describe "ObjectStore#get_if_exists & NotFoundError" do
     counting.exists_calls.should eq(0)
 
     # 2. MemoryObjectStore override
-    mem = Querious::IOStore::MemoryObjectStore.new
+    mem = ObjectStore::MemoryObjectStore.new
     mem.get_if_exists("nope").should be_nil
-    expect_raises(Querious::IOStore::NotFoundError) { mem.get("nope") }
+    expect_raises(ObjectStore::NotFoundError) { mem.get("nope") }
     mem.put("yes", "ok".to_slice)
     String.new(mem.get_if_exists("yes").not_nil!).should eq("ok")
 
@@ -513,7 +509,7 @@ describe "ObjectStore#get_if_exists & NotFoundError" do
     tmp_dir = File.tempname("querious_get_if_exists")
     Dir.mkdir_p(tmp_dir)
     begin
-      local = Querious::IOStore::LocalObjectStore.new(tmp_dir)
+      local = ObjectStore::LocalObjectStore.new(tmp_dir)
       local.get_if_exists("missing.json").should be_nil
       local.put("found.json", %({"ok":true}).to_slice)
       String.new(local.get_if_exists("found.json").not_nil!).should eq(%({"ok":true}))
@@ -553,10 +549,10 @@ describe "ObjectStore#get_if_exists & NotFoundError" do
       end
     end
     begin
-      http = Querious::IOStore::HttpObjectStore.new("http://127.0.0.1:#{addr.port}")
+      http = ObjectStore::HttpObjectStore.new("http://127.0.0.1:#{addr.port}")
       http.get_if_exists("missing.txt").should be_nil
       String.new(http.get_if_exists("doc.txt").not_nil!).should eq("hello-http")
-      expect_raises(Querious::IOStore::NotFoundError) { http.get("missing.txt") }
+      expect_raises(ObjectStore::NotFoundError) { http.get("missing.txt") }
       head_requests.should eq(0)
       get_requests.should eq(3)
     ensure
@@ -566,14 +562,14 @@ describe "ObjectStore#get_if_exists & NotFoundError" do
   end
 end
 
-describe Querious::IOStore::ObjectStoreRegistry do
+describe ObjectStore::ObjectStoreRegistry do
   it "synchronizes concurrent register and resolve calls safely" do
-    registry = Querious::IOStore::ObjectStoreRegistry.new
+    registry = ObjectStore::ObjectStoreRegistry.new
     default_store, bare_path = registry.resolve("/tmp/file.parquet")
-    default_store.should be_a(Querious::IOStore::LocalObjectStore)
+    default_store.should be_a(ObjectStore::LocalObjectStore)
     bare_path.should eq("/tmp/file.parquet")
 
-    expect_raises(Querious::Error, /No ObjectStore registered/) do
+    expect_raises(ObjectStore::Error, /No ObjectStore registered/) do
       registry.resolve("unknown://bucket/key")
     end
 
@@ -586,7 +582,7 @@ describe Querious::IOStore::ObjectStoreRegistry do
     workers.times do |i|
       work = -> do
         scheme = "custom#{i}"
-        store = Querious::IOStore::MemoryObjectStore.new
+        store = ObjectStore::MemoryObjectStore.new
         store.put("k", "v#{i}".to_slice)
         registry.register(scheme, store)
         20.times do
@@ -594,7 +590,7 @@ describe Querious::IOStore::ObjectStoreRegistry do
           resolved_store.should be(store)
           resolved_path.should eq("dir/file-#{i}.bin")
           mem_store, mem_path = registry.resolve("mem://shared")
-          mem_store.should be_a(Querious::IOStore::MemoryObjectStore)
+          mem_store.should be_a(ObjectStore::MemoryObjectStore)
           mem_path.should eq("shared")
         end
         done.send(nil)
@@ -615,7 +611,7 @@ describe "LocalObjectStore Isolated I/O Worker Pool" do
   it "supports full CRUD and concurrent operations with io_workers > 0" do
     tmp_dir = File.tempname("querious_local_io_pool")
     Dir.mkdir_p(tmp_dir)
-    local = Querious::IOStore::LocalObjectStore.new(tmp_dir, durable: true, io_workers: 2)
+    local = ObjectStore::LocalObjectStore.new(tmp_dir, durable: true, io_workers: 2)
     begin
       local.io_workers.should eq(2)
       {% if flag?(:execution_context) %}

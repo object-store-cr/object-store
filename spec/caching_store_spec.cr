@@ -2,9 +2,9 @@ require "./spec_helper"
 require "file_utils"
 
 private class CacheCountingStore
-  include Querious::IOStore::ObjectStore
+  include ObjectStore
 
-  getter inner : Querious::IOStore::MemoryObjectStore
+  getter inner : ObjectStore::MemoryObjectStore
   @mutex = Mutex.new
   @get_calls = 0
   @get_if_exists_calls = 0
@@ -13,7 +13,7 @@ private class CacheCountingStore
   @exists_calls = 0
   @requested_ranges = [] of {String, Int64, Int64}
 
-  def initialize(@inner : Querious::IOStore::MemoryObjectStore = Querious::IOStore::MemoryObjectStore.new)
+  def initialize(@inner : ObjectStore::MemoryObjectStore = ObjectStore::MemoryObjectStore.new)
   end
 
   def get_calls : Int32
@@ -89,14 +89,14 @@ private class CacheCountingStore
   end
 end
 
-describe Querious::IOStore::CachingObjectStore do
+describe ObjectStore::CachingObjectStore do
   it "caches head_size in a bounded LRU and evicts oldest entries" do
     backing = CacheCountingStore.new
     backing.put("a.parquet", Bytes.new(100, 1_u8))
     backing.put("b.parquet", Bytes.new(200, 2_u8))
     backing.put("c.parquet", Bytes.new(300, 3_u8))
 
-    cache = Querious::IOStore::CachingObjectStore.new(backing, max_head_entries: 2)
+    cache = ObjectStore::CachingObjectStore.new(backing, max_head_entries: 2)
 
     cache.head_size("a.parquet").should eq(100_i64)
     cache.head_size("a.parquet").should eq(100_i64)
@@ -128,7 +128,7 @@ describe Querious::IOStore::CachingObjectStore do
     backing.put("table/part-001.cidx", "companion-index-bytes".to_slice)
     backing.put("table/large.bin", Bytes.new(2048, 7_u8))
 
-    cache = Querious::IOStore::CachingObjectStore.new(
+    cache = ObjectStore::CachingObjectStore.new(
       backing,
       max_memory_bytes: 64_i64 * 1024,
       max_object_cache_bytes: 1024_i64,
@@ -179,7 +179,7 @@ describe Querious::IOStore::CachingObjectStore do
     "PAR1".to_slice.copy_to(payload[payload.size - 4, 4])
     backing.put("warehouse/data.parquet", payload)
 
-    cache = Querious::IOStore::CachingObjectStore.new(
+    cache = ObjectStore::CachingObjectStore.new(
       backing,
       block_size: 2048,
       max_memory_bytes: 64_i64 * 1024,
@@ -187,7 +187,7 @@ describe Querious::IOStore::CachingObjectStore do
 
     # Query 1: opens RangeReadIO, reads footer + cross-block column slice, then closes RangeReadIO
     cache.open_read("warehouse/data.parquet") do |io|
-      io.should be_a(Querious::IOStore::RangeReadIO)
+      io.should be_a(ObjectStore::RangeReadIO)
       io.seek(-20, IO::Seek::End)
       buf = Bytes.new(20)
       io.read_fully(buf)
@@ -240,7 +240,7 @@ describe Querious::IOStore::CachingObjectStore do
       backing.put("seg/_manifest/latest.json", %({"epoch":7}).to_slice)
 
       # RAM fits only 2 blocks (2048 bytes), Disk fits 4 blocks (4096 bytes)
-      cache = Querious::IOStore::CachingObjectStore.new(
+      cache = ObjectStore::CachingObjectStore.new(
         backing,
         block_size: 1024,
         max_memory_bytes: 2048_i64,
@@ -274,7 +274,7 @@ describe Querious::IOStore::CachingObjectStore do
       Dir.glob(File.join(disk_dir, "**", "*")).any?(&.includes?(".tmp.")).should be_false
 
       # Warm-start: brand new CachingObjectStore (empty RAM) hits deterministic SHA-256 disk files!
-      warm_cache = Querious::IOStore::CachingObjectStore.new(
+      warm_cache = ObjectStore::CachingObjectStore.new(
         backing,
         block_size: 1024,
         max_memory_bytes: 2048_i64,
@@ -311,7 +311,7 @@ describe Querious::IOStore::CachingObjectStore do
       backing.put("doc/a.bin", "version-1".to_slice)
       backing.put("doc/b.bin", "beta-1".to_slice)
 
-      cache = Querious::IOStore::CachingObjectStore.new(
+      cache = ObjectStore::CachingObjectStore.new(
         backing,
         block_size: 1024,
         max_memory_bytes: 64_i64 * 1024,
@@ -365,7 +365,7 @@ describe Querious::IOStore::CachingObjectStore do
       end
       payloads.each_with_index { |p, idx| backing.put("part-#{idx}.parquet", p) }
 
-      cache = Querious::IOStore::CachingObjectStore.new(
+      cache = ObjectStore::CachingObjectStore.new(
         backing,
         block_size: 1024,
         max_memory_bytes: 8_i64 * 1024,
@@ -431,7 +431,7 @@ describe Querious::IOStore::CachingObjectStore do
       backing.put("custom/live.json", "live-1".to_slice)
 
       # 1. Default linearizable bypass even with positive metadata_ttl
-      cache = Querious::IOStore::CachingObjectStore.new(
+      cache = ObjectStore::CachingObjectStore.new(
         backing,
         metadata_ttl: 5.seconds,
         disk_cache_dir: disk_dir,
@@ -455,7 +455,7 @@ describe Querious::IOStore::CachingObjectStore do
       cache.memory_used_bytes.should eq(0_i64)
 
       # 2. metadata_ttl == Time::Span::ZERO bypasses latest.json and /watermark completely
-      zero_ttl_cache = Querious::IOStore::CachingObjectStore.new(
+      zero_ttl_cache = ObjectStore::CachingObjectStore.new(
         backing,
         metadata_ttl: Time::Span::ZERO,
         disk_cache_dir: disk_dir,
@@ -471,7 +471,7 @@ describe Querious::IOStore::CachingObjectStore do
       zero_ttl_cache.disk_used_bytes.should eq(0_i64)
 
       # 3. Custom never_cache_matcher
-      custom_cache = Querious::IOStore::CachingObjectStore.new(
+      custom_cache = ObjectStore::CachingObjectStore.new(
         backing,
         metadata_ttl: 10.seconds,
         never_cache_matcher: ->(p : String) { p.starts_with?("custom/") },
@@ -493,7 +493,7 @@ describe Querious::IOStore::CachingObjectStore do
       backing.put("obj/large_len.bin", "0123456789ABCDEF".to_slice)
 
       # Hook backing store that invalidates the cache mid-read (simulating concurrent put/invalidate/clear)
-      hook_cache : Querious::IOStore::CachingObjectStore? = nil
+      hook_cache : ObjectStore::CachingObjectStore? = nil
       invalidate_on_first = true
       racy_backing = RacyBackingStore.new(backing) do |path|
         if invalidate_on_first && path == "obj/race.bin"
@@ -503,7 +503,7 @@ describe Querious::IOStore::CachingObjectStore do
         end
       end
 
-      cache = Querious::IOStore::CachingObjectStore.new(
+      cache = ObjectStore::CachingObjectStore.new(
         racy_backing,
         block_size: 8,
         max_memory_bytes: 64_i64 * 1024,
@@ -543,7 +543,7 @@ describe Querious::IOStore::CachingObjectStore do
     backing.put("hot/block.parquet", payload)
 
     slow_backing = SlowBlockStore.new(backing, delay: 30.milliseconds)
-    cache = Querious::IOStore::CachingObjectStore.new(
+    cache = ObjectStore::CachingObjectStore.new(
       slow_backing,
       block_size: 1024,
       max_memory_bytes: 64_i64 * 1024,
@@ -594,13 +594,13 @@ describe Querious::IOStore::CachingObjectStore do
     4.times do
       err = err_ch.receive
       err.should_not be_nil
-      err.should be_a(Querious::IOStore::NotFoundError)
+      err.should be_a(ObjectStore::NotFoundError)
     end
   end
 end
 
 private class RacyBackingStore
-  include Querious::IOStore::ObjectStore
+  include ObjectStore
 
   def initialize(@inner : CacheCountingStore, &@on_get : String -> Nil)
   end
@@ -641,7 +641,7 @@ private class RacyBackingStore
 end
 
 private class SlowBlockStore
-  include Querious::IOStore::ObjectStore
+  include ObjectStore
 
   def initialize(@inner : CacheCountingStore, @delay : Time::Span)
   end

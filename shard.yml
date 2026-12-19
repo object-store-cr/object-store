@@ -1,16 +1,11 @@
-name: querious-object-store
+name: object-store
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Pluggable ObjectStore abstraction (Memory, Local, HTTP Range) and URI registry for Querious.
+  Pluggable ObjectStore abstraction (Memory, Local, HTTP Range, Two-Tier Caching) and URI registry for Crystal.
 
 crystal: '>= 1.22.0'
 license: MIT
-
-dependencies:
-  querious-columnar:
-    github: querious-cr/columnar
-    branch: main

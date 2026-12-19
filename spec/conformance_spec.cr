@@ -4,14 +4,14 @@ require "file_utils"
 require "json"
 
 private class RangeSpyStore
-  include Querious::IOStore::ObjectStore
+  include ObjectStore
 
-  getter inner : Querious::IOStore::MemoryObjectStore
+  getter inner : ObjectStore::MemoryObjectStore
   getter range_calls = [] of {Int64, Int64}
   getter open_write_calls : Int32 = 0
   getter put_calls : Int32 = 0
 
-  def initialize(@inner : Querious::IOStore::MemoryObjectStore = Querious::IOStore::MemoryObjectStore.new)
+  def initialize(@inner : ObjectStore::MemoryObjectStore = ObjectStore::MemoryObjectStore.new)
   end
 
   def get(path : String) : Bytes
@@ -27,7 +27,7 @@ private class RangeSpyStore
     @inner.head_size(path)
   end
 
-  def head(path : String) : Querious::IOStore::ObjectMeta
+  def head(path : String) : ObjectStore::ObjectMeta
     @inner.head(path)
   end
 
@@ -56,18 +56,18 @@ private class RangeSpyStore
   end
 end
 
-private def run_conformance_suite(store : Querious::IOStore::ObjectStore)
+private def run_conformance_suite(store : ObjectStore)
   # 1. Missing object contract: NotFoundError everywhere
   store.exists?("does/not/exist.bin").should be_false
   store.get_if_exists("does/not/exist.bin").should be_nil
-  expect_raises(Querious::IOStore::NotFoundError) { store.get("does/not/exist.bin") }
-  expect_raises(Querious::IOStore::NotFoundError) { store.head("does/not/exist.bin") }
-  expect_raises(Querious::IOStore::NotFoundError) { store.head_size("does/not/exist.bin") }
-  expect_raises(Querious::IOStore::NotFoundError) { store.get_range("does/not/exist.bin", 0_i64, 4_i64) }
-  expect_raises(Querious::IOStore::NotFoundError) { store.get_opts("does/not/exist.bin", Querious::IOStore::GetOptions.new) }
-  expect_raises(Querious::IOStore::NotFoundError) { store.open_read_io("does/not/exist.bin") }
-  expect_raises(Querious::IOStore::NotFoundError) { store.copy("does/not/exist.bin", "dst.bin") }
-  expect_raises(Querious::IOStore::NotFoundError) { store.rename("does/not/exist.bin", "dst.bin") }
+  expect_raises(ObjectStore::NotFoundError) { store.get("does/not/exist.bin") }
+  expect_raises(ObjectStore::NotFoundError) { store.head("does/not/exist.bin") }
+  expect_raises(ObjectStore::NotFoundError) { store.head_size("does/not/exist.bin") }
+  expect_raises(ObjectStore::NotFoundError) { store.get_range("does/not/exist.bin", 0_i64, 4_i64) }
+  expect_raises(ObjectStore::NotFoundError) { store.get_opts("does/not/exist.bin", ObjectStore::GetOptions.new) }
+  expect_raises(ObjectStore::NotFoundError) { store.open_read_io("does/not/exist.bin") }
+  expect_raises(ObjectStore::NotFoundError) { store.copy("does/not/exist.bin", "dst.bin") }
+  expect_raises(ObjectStore::NotFoundError) { store.rename("does/not/exist.bin", "dst.bin") }
 
   # 2. Put, Get, Head, ObjectMeta, get_range, get_ranges
   payload = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_slice
@@ -96,50 +96,50 @@ private def run_conformance_suite(store : Querious::IOStore::ObjectStore)
   slices.map { |s| String.new(s) }.should eq(["KLMN", "23456", "4567", "", "XYZ"])
 
   # 3. PutMode (Create, Update(etag), Overwrite) & GetOptions (if_match, if_none_match)
-  m1 = store.put_opts("cas/doc.txt", "v1".to_slice, Querious::IOStore::PutMode::Create)
+  m1 = store.put_opts("cas/doc.txt", "v1".to_slice, ObjectStore::PutMode::Create)
   m1.size.should eq(2_i64)
   etag1 = m1.e_tag.not_nil!
 
   # Create on existing fails with PreconditionFailedError
-  expect_raises(Querious::IOStore::PreconditionFailedError) do
-    store.put_opts("cas/doc.txt", "v1-dup".to_slice, Querious::IOStore::PutMode::Create)
+  expect_raises(ObjectStore::PreconditionFailedError) do
+    store.put_opts("cas/doc.txt", "v1-dup".to_slice, ObjectStore::PutMode::Create)
   end
 
   # Conditional read with matching/mismatching ETags
-  String.new(store.get_opts("cas/doc.txt", Querious::IOStore::GetOptions.new(if_match: etag1))).should eq("v1")
-  expect_raises(Querious::IOStore::PreconditionFailedError) do
-    store.get_opts("cas/doc.txt", Querious::IOStore::GetOptions.new(if_match: "\"wrong-etag\""))
+  String.new(store.get_opts("cas/doc.txt", ObjectStore::GetOptions.new(if_match: etag1))).should eq("v1")
+  expect_raises(ObjectStore::PreconditionFailedError) do
+    store.get_opts("cas/doc.txt", ObjectStore::GetOptions.new(if_match: "\"wrong-etag\""))
   end
-  expect_raises(Querious::IOStore::NotModifiedError) do
-    store.get_opts("cas/doc.txt", Querious::IOStore::GetOptions.new(if_none_match: etag1))
+  expect_raises(ObjectStore::NotModifiedError) do
+    store.get_opts("cas/doc.txt", ObjectStore::GetOptions.new(if_none_match: etag1))
   end
-  String.new(store.get_opts("cas/doc.txt", Querious::IOStore::GetOptions.new(if_none_match: "\"other\""))).should eq("v1")
+  String.new(store.get_opts("cas/doc.txt", ObjectStore::GetOptions.new(if_none_match: "\"other\""))).should eq("v1")
 
   # Conditional Update succeeds with matching ETag and returns new ETag
-  m2 = store.put_opts("cas/doc.txt", "v2-updated".to_slice, Querious::IOStore::PutMode.update(etag1))
+  m2 = store.put_opts("cas/doc.txt", "v2-updated".to_slice, ObjectStore::PutMode.update(etag1))
   m2.size.should eq(10_i64)
   etag2 = m2.e_tag.not_nil!
   etag2.should_not eq(etag1)
   String.new(store.get("cas/doc.txt")).should eq("v2-updated")
 
   # Stale ETag update fails with PreconditionFailedError
-  expect_raises(Querious::IOStore::PreconditionFailedError) do
-    store.put_opts("cas/doc.txt", "v3-stale".to_slice, Querious::IOStore::PutMode.update(etag1))
+  expect_raises(ObjectStore::PreconditionFailedError) do
+    store.put_opts("cas/doc.txt", "v3-stale".to_slice, ObjectStore::PutMode.update(etag1))
   end
   # Update on missing key fails with PreconditionFailedError
-  expect_raises(Querious::IOStore::PreconditionFailedError) do
-    store.put_opts("cas/missing.txt", "nope".to_slice, Querious::IOStore::PutMode.update(etag1))
+  expect_raises(ObjectStore::PreconditionFailedError) do
+    store.put_opts("cas/missing.txt", "nope".to_slice, ObjectStore::PutMode.update(etag1))
   end
 
   # Overwrite replaces unconditionally
-  m3 = store.put_opts("cas/doc.txt", "v3".to_slice, Querious::IOStore::PutMode::Overwrite)
+  m3 = store.put_opts("cas/doc.txt", "v3".to_slice, ObjectStore::PutMode::Overwrite)
   m3.size.should eq(2_i64)
   String.new(store.get("cas/doc.txt")).should eq("v3")
 
   # 4. Copy, copy_if_not_exists, rename
   store.copy("cas/doc.txt", "cas/doc_copy.txt")
   String.new(store.get("cas/doc_copy.txt")).should eq("v3")
-  expect_raises(Querious::IOStore::PreconditionFailedError) do
+  expect_raises(ObjectStore::PreconditionFailedError) do
     store.copy_if_not_exists("cas/doc.txt", "cas/doc_copy.txt")
   end
   store.copy_if_not_exists("cas/doc.txt", "cas/doc_unique.txt")
@@ -202,14 +202,14 @@ end
 
 describe "Cross-Backend ObjectStore Conformance" do
   it "passes full conformance on MemoryObjectStore" do
-    run_conformance_suite(Querious::IOStore::MemoryObjectStore.new)
+    run_conformance_suite(ObjectStore::MemoryObjectStore.new)
   end
 
   it "passes full conformance on LocalObjectStore" do
     tmp_dir = File.tempname("querious_conformance_local")
     Dir.mkdir_p(tmp_dir)
     begin
-      run_conformance_suite(Querious::IOStore::LocalObjectStore.new(tmp_dir, durable: true))
+      run_conformance_suite(ObjectStore::LocalObjectStore.new(tmp_dir, durable: true))
     ensure
       FileUtils.rm_rf(tmp_dir)
     end
@@ -219,8 +219,8 @@ describe "Cross-Backend ObjectStore Conformance" do
     tmp_dir = File.tempname("querious_conformance_cached")
     Dir.mkdir_p(tmp_dir)
     begin
-      inner = Querious::IOStore::LocalObjectStore.new(tmp_dir, durable: true)
-      cache = Querious::IOStore::CachingObjectStore.new(
+      inner = ObjectStore::LocalObjectStore.new(tmp_dir, durable: true)
+      cache = ObjectStore::CachingObjectStore.new(
         inner,
         block_size: 16,
         max_memory_bytes: 64_i64 * 1024,
@@ -233,25 +233,25 @@ describe "Cross-Backend ObjectStore Conformance" do
   end
 
   it "passes full conformance on HttpObjectStore backed by HTTP::Server" do
-    mem = Querious::IOStore::MemoryObjectStore.new
+    mem = ObjectStore::MemoryObjectStore.new
     server = HTTP::Server.new do |ctx|
       key = ctx.request.path.lstrip('/')
       case ctx.request.method
       when "PUT"
         body = ctx.request.body.try(&.getb_to_end) || Bytes.empty
         mode = if ctx.request.headers["If-None-Match"]? == "*"
-                 Querious::IOStore::PutMode::Create
+                 ObjectStore::PutMode::Create
                elsif im = ctx.request.headers["If-Match"]?
-                 Querious::IOStore::PutMode.update(im)
+                 ObjectStore::PutMode.update(im)
                else
-                 Querious::IOStore::PutMode::Overwrite
+                 ObjectStore::PutMode::Overwrite
                end
         begin
           meta = mem.put_opts(key, body, mode)
           ctx.response.headers["ETag"] = meta.e_tag.not_nil! if meta.e_tag
           ctx.response.headers["Last-Modified"] = HTTP.format_time(meta.last_modified.not_nil!) if meta.last_modified
           ctx.response.status_code = 200
-        rescue Querious::IOStore::PreconditionFailedError
+        rescue ObjectStore::PreconditionFailedError
           ctx.response.status_code = 412
           ctx.response.print("PreconditionFailed")
         end
@@ -262,7 +262,7 @@ describe "Cross-Backend ObjectStore Conformance" do
           ctx.response.headers["ETag"] = meta.e_tag.not_nil! if meta.e_tag
           ctx.response.headers["Last-Modified"] = HTTP.format_time(meta.last_modified.not_nil!) if meta.last_modified
           ctx.response.status_code = 200
-        rescue Querious::IOStore::NotFoundError
+        rescue ObjectStore::NotFoundError
           ctx.response.status_code = 404
         end
       when "GET"
@@ -288,7 +288,7 @@ describe "Cross-Backend ObjectStore Conformance" do
                 ctx.response.status_code = 400
               end
             else
-              opts = Querious::IOStore::GetOptions.new(
+              opts = ObjectStore::GetOptions.new(
                 if_match: ctx.request.headers["If-Match"]?,
                 if_none_match: ctx.request.headers["If-None-Match"]?,
               )
@@ -298,11 +298,11 @@ describe "Cross-Backend ObjectStore Conformance" do
               ctx.response.status_code = 200
               ctx.response.write(data)
             end
-          rescue Querious::IOStore::NotFoundError
+          rescue ObjectStore::NotFoundError
             ctx.response.status_code = 404
-          rescue Querious::IOStore::PreconditionFailedError
+          rescue ObjectStore::PreconditionFailedError
             ctx.response.status_code = 412
-          rescue Querious::IOStore::NotModifiedError
+          rescue ObjectStore::NotModifiedError
             ctx.response.status_code = 304
           end
         end
@@ -325,7 +325,7 @@ describe "Cross-Backend ObjectStore Conformance" do
       end
     end
 
-    store = Querious::IOStore::HttpObjectStore.new("http://127.0.0.1:#{addr.port}")
+    store = ObjectStore::HttpObjectStore.new("http://127.0.0.1:#{addr.port}")
     begin
       run_conformance_suite(store)
       store.pooled_connections.should be > 0
@@ -359,7 +359,7 @@ describe "ObjectStore Coalescing, CachingObjectStore Safety, and HttpObjectStore
 
   it "delegates CachingObjectStore#open_write without buffering via put and protects cache with copy_on_read" do
     spy = RangeSpyStore.new
-    cache = Querious::IOStore::CachingObjectStore.new(
+    cache = ObjectStore::CachingObjectStore.new(
       spy,
       block_size: 16,
       max_memory_bytes: 4096_i64,
@@ -441,7 +441,7 @@ describe "ObjectStore Coalescing, CachingObjectStore Safety, and HttpObjectStore
       end
     end
 
-    store = Querious::IOStore::HttpObjectStore.new(
+    store = ObjectStore::HttpObjectStore.new(
       "http://127.0.0.1:#{addr.port}",
       max_retries: 3,
       base_backoff_ms: 5,
@@ -456,7 +456,7 @@ describe "ObjectStore Coalescing, CachingObjectStore Safety, and HttpObjectStore
       String.new(store.get("redir-301")).should eq("reached-destination")
       redirect_hops.should eq(2)
 
-      expect_raises(Querious::Error, /exceeded max redirects/) do
+      expect_raises(ObjectStore::Error, /exceeded max redirects/) do
         store.get("loop")
       end
     ensure

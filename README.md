@@ -1,13 +1,13 @@
-# querious-object-store
+# object-store
 
-Pluggable object storage abstraction and URI registry for Querious—the Crystal counterpart to Rust's `object_store` crate used by Apache DataFusion, Delta Lake, and Iceberg. Provides a uniform `ObjectStore` interface over in-memory, local filesystem, HTTP Range, and caching storage backends.
+Standalone, zero-dependency pluggable object storage abstraction and URI registry for Crystal—the Crystal counterpart to Rust's `object_store` crate. Provides a uniform `ObjectStore` interface over in-memory, local filesystem, HTTP Range, and two-tier (RAM + NVMe disk) caching storage backends, with companion drivers for AWS S3 (`object-store-s3`), Google Cloud Storage (`object-store-gcs`), and Azure Blob / ADLS Gen2 (`object-store-azure`).
 
 ## Features
 
-- **Uniform `ObjectStore` interface:** Supports `get`, `get_if_exists`, `get_opts`, `get_range`, `put`, `put_if_absent`, `put_opts` (`PutMode::Overwrite` / `Create` / `Update`), `head`, `list`, `delete`, `delete_many`, and `MultipartUpload`.
-- **Built-in backends:** `MemoryObjectStore` (in-memory with ETag/versioning), `LocalObjectStore` (atomic local filesystem I/O with streaming multipart temp files), and `HttpObjectStore` (HTTP/HTTPS with `Range` byte-range reads and connection reuse).
-- **Transparent caching & range I/O:** `CachingObjectStore` for read-through caching and `RangeReadIO` adapting random-access byte ranges into Crystal's `IO` interface for Parquet, Vortex, and Arrow IPC readers.
-- **Scheme-based URI routing:** `ObjectStoreRegistry` resolves `file://`, `mem://`, `http://`, `https://`, and custom schemes (such as `s3://` from `querious-s3`) into `{ObjectStore, path}` pairs.
+- **Uniform `ObjectStore` interface:** Supports `get`, `get_if_exists`, `get_opts`, `get_range`, `get_ranges`, `put`, `put_if_absent`, `put_opts` (`PutMode::Overwrite` / `Create` / `Update`), `head`, `list`, `list_with_delimiter`, `copy`, `rename`, `delete`, `delete_many`, and `MultipartUpload`.
+- **Built-in backends:** `ObjectStore::Memory` (`MemoryObjectStore`), `ObjectStore::Local` (`LocalObjectStore`), and `ObjectStore::Http` (`HttpObjectStore` with HTTP `Range` reads, redirects, retries, and connection pooling).
+- **Transparent caching & range I/O:** `ObjectStore::Caching` (`CachingObjectStore`) for two-tier RAM + local disk caching and `ObjectStore::RangeReadIO` adapting random-access byte ranges into Crystal's `IO` interface.
+- **Scheme-based URI routing:** `ObjectStore::Registry` (`ObjectStoreRegistry`) resolves `file://`, `mem://`, `http://`, `https://`, and cloud schemes (`s3://`, `gs://`, `az://`, `abfs://`) into `{ObjectStore, path}` pairs.
 
 ## Installation
 
@@ -15,7 +15,7 @@ Add this to your application's `shard.yml`:
 
 ```yaml
 dependencies:
-  querious-object-store:
+  object-store:
     github: querious-cr/object-store
     branch: main
 ```
@@ -25,14 +25,14 @@ dependencies:
 ## Quick Example
 
 ```crystal
-require "querious-object-store"
+require "object-store"
 
-registry = Querious::IOStore::ObjectStoreRegistry.new
+registry = ObjectStore::Registry.new
 store, path = registry.resolve("mem://events/batch-001.bin")
 
-store.put(path, "hello querious".to_slice)
-slice = store.get_range(path, offset: 6_i64, length: 8_i64)
-puts String.new(slice) # => "querious"
+store.put(path, "hello object-store".to_slice)
+slice = store.get_range(path, offset: 6_i64, length: 12_i64)
+puts String.new(slice) # => "object-store"
 ```
 
 ## Testing & Benchmarking

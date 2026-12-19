@@ -1,6 +1,7 @@
 require "file_utils"
 require "random/secure"
 {% if flag?(:unix) %}
+  require "c/sys/mman"
   require "c/sys/stat"
 {% end %}
 
@@ -727,7 +728,218 @@ module ObjectStore
   class LocalObjectStore
     include ObjectStore
 
-    DEFAULT_IO_QUEUE_CAPACITY = 64
+    DEFAULT_IO_QUEUE_CAPACITY =       64
+    DEFAULT_MAX_MMAP_ENTRIES  =      128
+    DEFAULT_MIN_MMAP_SIZE     = 4096_i64
+
+    # Shared atomic counters for the `LocalObjectStore` mmap cache.
+    class MmapStats
+      @hits = Atomic(Int64).new(0_i64)
+      @misses = Atomic(Int64).new(0_i64)
+      @evictions = Atomic(Int64).new(0_i64)
+      @unmaps = Atomic(Int64).new(0_i64)
+
+      def hit! : Nil
+        @hits.add(1_i64)
+      end
+
+      def miss! : Nil
+        @misses.add(1_i64)
+      end
+
+      def eviction! : Nil
+        @evictions.add(1_i64)
+      end
+
+      def unmap! : Nil
+        @unmaps.add(1_i64)
+      end
+
+      def hits : Int64
+        @hits.get
+      end
+
+      def misses : Int64
+        @misses.get
+      end
+
+      def evictions : Int64
+        @evictions.get
+      end
+
+      def unmaps : Int64
+        @unmaps.get
+      end
+    end
+
+    # Reference-counted read-only `PROT_READ | MAP_PRIVATE` memory mapping entry
+    # cached by `LocalObjectStore` when `use_mmap: true`.
+    class MmapEntry
+      getter ptr : Pointer(UInt8)
+      getter size : Int64
+      getter mtime_ns : Int64
+      getter ino : UInt64
+      getter ref_count : Atomic(Int32)
+
+      @unmapped = Atomic(Bool).new(false)
+      @stats : MmapStats?
+
+      def initialize(
+        @ptr : Pointer(UInt8),
+        @size : Int64,
+        @mtime_ns : Int64,
+        @ino : UInt64,
+        @stats : MmapStats? = nil,
+      )
+        @ref_count = Atomic(Int32).new(1)
+      end
+
+      @[AlwaysInline]
+      def retain : self
+        @ref_count.add(1)
+        self
+      end
+
+      def release : Nil
+        if @ref_count.sub(1) == 1
+          unmap_once!
+        end
+      end
+
+      def unmapped? : Bool
+        @unmapped.get
+      end
+
+      def to_slice : Bytes
+        raise IO::Error.new("MmapEntry has already been unmapped") if @unmapped.get
+        if @size > Int32::MAX.to_i64
+          raise OverflowError.new("Mapped file size #{@size} exceeds Bytes maximum length")
+        end
+        @size == 0_i64 ? Bytes.empty : Bytes.new(@ptr, @size.to_i32)
+      end
+
+      def slice_at(offset : Int64, length : Int32) : Bytes
+        raise IO::Error.new("MmapEntry has already been unmapped") if @unmapped.get
+        if offset < 0_i64 || length < 0 || offset > @size || length.to_i64 > @size - offset
+          raise ArgumentError.new(
+            "Mapped slice [#{offset}, #{offset + length.to_i64}) out of bounds for size #{@size}"
+          )
+        end
+        length == 0 ? Bytes.empty : Bytes.new(@ptr + offset, length)
+      end
+
+      def unmap_once! : Nil
+        return if @unmapped.swap(true)
+        {% if flag?(:unix) %}
+          if !@ptr.null? && @size > 0_i64
+            LibC.munmap(@ptr.as(Void*), @size.to_u64)
+          end
+        {% end %}
+        @stats.try(&.unmap!)
+      end
+
+      def finalize
+        unmap_once!
+      end
+    end
+
+    # Zero-copy seekable read-only `IO` backed by a retained `MmapEntry`.
+    # Supports direct `#slice_at` for zero-allocation segment reads (e.g. Vortex)
+    # without `open`/`pread`/`close` syscalls or buffer copies.
+    class MmapReadIO < IO
+      getter size : Int64
+
+      @entry : MmapEntry
+      @pos : Int64 = 0_i64
+      @closed = Atomic(Bool).new(false)
+
+      def initialize(@entry : MmapEntry)
+        @size = @entry.size
+      end
+
+      def pos : Int64
+        @pos
+      end
+
+      def pos=(value : Int) : Int64
+        check_open
+        target = value.to_i64
+        raise ArgumentError.new("Negative pos: #{target}") if target < 0_i64
+        @pos = target
+      end
+
+      def seek(offset : Int, whence : IO::Seek = IO::Seek::Set) : Int64
+        check_open
+        target = case whence
+                 when IO::Seek::Set     then offset.to_i64
+                 when IO::Seek::Current then @pos + offset.to_i64
+                 when IO::Seek::End     then @size + offset.to_i64
+                 else
+                   raise ArgumentError.new("Unsupported IO::Seek whence: #{whence}")
+                 end
+        self.pos = target
+      end
+
+      def rewind : self
+        check_open
+        @pos = 0_i64
+        self
+      end
+
+      def skip(bytes_count : Int) : Nil
+        check_open
+        raise ArgumentError.new("Negative skip count: #{bytes_count}") if bytes_count < 0
+        target = @pos + bytes_count.to_i64
+        raise IO::EOFError.new if target > @size
+        @pos = target
+      end
+
+      def skip_to_end : Nil
+        check_open
+        @pos = @size
+      end
+
+      def slice_at(offset : Int64, length : Int32) : Bytes
+        check_open
+        @entry.slice_at(offset, length)
+      end
+
+      def read_byte : UInt8?
+        check_open
+        return nil if @pos >= @size
+        b = (@entry.ptr + @pos).value
+        @pos += 1_i64
+        b
+      end
+
+      def read(slice : Bytes) : Int32
+        check_open
+        return 0 if slice.empty? || @pos >= @size
+        avail = @size - @pos
+        n = Math.min(slice.size.to_i64, avail).to_i32
+        return 0 if n <= 0
+        Intrinsics.memcpy(slice.to_unsafe.as(Void*), (@entry.ptr + @pos).as(Void*), n.to_u64, false)
+        @pos += n.to_i64
+        n
+      end
+
+      def write(slice : Bytes) : Nil
+        raise IO::Error.new("MmapReadIO is read-only")
+      end
+
+      def closed? : Bool
+        @closed.get
+      end
+
+      def close : Nil
+        return if @closed.swap(true)
+        @entry.release
+      end
+
+      def finalize
+        close
+      end
+    end
 
     # Streaming temp-file-backed `MultipartUpload` for `LocalObjectStore`.
     class LocalMultipartUpload
@@ -761,6 +973,7 @@ module ObjectStore
             @file.fsync if @store.durable?
             @file.close
             File.rename(@tmp_path, @full_path)
+            @store.invalidate_mmap_full(@full_path)
             @store.fsync_parent_dir(@full_path)
           rescue ex
             @file.close unless @file.closed?
@@ -783,10 +996,16 @@ module ObjectStore
     getter root : String
     getter? durable : Bool
     getter io_workers : Int32
+    getter? use_mmap : Bool
+    getter max_mmap_entries : Int32
+    getter min_mmap_size : Int64
 
     @canonical_root : String
     @canonical_root_prefix : String
     @cas_mutex = Mutex.new
+    @mmap_mutex = Mutex.new
+    @mmap_cache = {} of String => MmapEntry
+    @mmap_stats = MmapStats.new
 
     {% if flag?(:execution_context) %}
       @io_jobs : Channel(Proc(Nil))? = nil
@@ -799,9 +1018,14 @@ module ObjectStore
       @durable : Bool = true,
       @io_workers : Int32 = 0,
       io_queue_capacity : Int32 = DEFAULT_IO_QUEUE_CAPACITY,
+      @use_mmap : Bool = false,
+      @max_mmap_entries : Int32 = DEFAULT_MAX_MMAP_ENTRIES,
+      @min_mmap_size : Int64 = DEFAULT_MIN_MMAP_SIZE,
     )
       raise ArgumentError.new("io_workers must be non-negative, got #{@io_workers}") if @io_workers < 0
       raise ArgumentError.new("io_queue_capacity must be positive, got #{io_queue_capacity}") if io_queue_capacity <= 0
+      raise ArgumentError.new("max_mmap_entries must be non-negative, got #{@max_mmap_entries}") if @max_mmap_entries < 0
+      raise ArgumentError.new("min_mmap_size must be non-negative, got #{@min_mmap_size}") if @min_mmap_size < 0_i64
 
       @canonical_root = @root.empty? ? "" : File.expand_path(@root)
       @canonical_root_prefix = if @canonical_root.empty?
@@ -842,9 +1066,56 @@ module ObjectStore
 
     def close : Nil
       return if @closed.swap(true)
+      clear_mmap_cache
       {% if flag?(:execution_context) %}
         @io_jobs.try(&.close)
       {% end %}
+    end
+
+    def finalize
+      unless @closed.swap(true)
+        @mmap_cache.each_value(&.release)
+        @mmap_cache.clear
+      end
+    end
+
+    def mmap_cache_size : Int32
+      @mmap_mutex.synchronize { @mmap_cache.size }
+    end
+
+    def mmap_hit_count : Int64
+      @mmap_stats.hits
+    end
+
+    def mmap_miss_count : Int64
+      @mmap_stats.misses
+    end
+
+    def mmap_eviction_count : Int64
+      @mmap_stats.evictions
+    end
+
+    def mmap_unmap_count : Int64
+      @mmap_stats.unmaps
+    end
+
+    def invalidate(path : String) : Nil
+      invalidate_mmap_full(resolve(path))
+    end
+
+    def clear_mmap_cache : Nil
+      entries = @mmap_mutex.synchronize do
+        vals = @mmap_cache.values
+        @mmap_cache.clear
+        vals
+      end
+      entries.each(&.release)
+    end
+
+    protected def invalidate_mmap_full(full : String) : Nil
+      return unless @use_mmap
+      removed = @mmap_mutex.synchronize { @mmap_cache.delete(full) }
+      removed.try(&.release)
     end
 
     def resolve(path : String) : String
@@ -884,11 +1155,7 @@ module ObjectStore
     def get(path : String) : Bytes
       full = resolve(path)
       run_io do
-        begin
-          File.read(full).to_slice
-        rescue File::NotFoundError
-          raise NotFoundError.new("Object not found in LocalObjectStore: #{path.inspect}")
-        end
+        read_full_unlocked(path, full)
       end
     end
 
@@ -896,8 +1163,8 @@ module ObjectStore
       full = resolve(path)
       run_io do
         begin
-          File.read(full).to_slice
-        rescue File::NotFoundError
+          read_full_unlocked(path, full)
+        rescue NotFoundError | File::NotFoundError
           nil
         end
       end
@@ -921,43 +1188,78 @@ module ObjectStore
             end
           end
         end
-        begin
-          File.read(full).to_slice
-        rescue File::NotFoundError
-          raise NotFoundError.new("Object not found in LocalObjectStore: #{path.inspect}")
-        end
+        read_full_unlocked(path, full)
       end
     end
 
     def get_range(path : String, offset : Int64, length : Int64) : Bytes
       full = resolve(path)
       run_io do
-        total = begin
-          File.size(full).to_i64
-        rescue File::NotFoundError
-          raise NotFoundError.new("Object not found in LocalObjectStore: #{path.inspect}")
-        end
-        if length <= 0_i64
-          Bytes.empty
+        if @use_mmap
+          mmap_get_range_unlocked(path, full, offset, length)
         else
-          start = offset < 0_i64 ? 0_i64 : offset
-          if start >= total
-            Bytes.empty
-          else
-            actual_len = Math.min(Math.min(length, total - start), Int32::MAX.to_i64).to_i32
-            result = Bytes.new(actual_len)
+          get_range_file_unlocked(path, full, offset, length)
+        end
+      end
+    end
+
+    # Reads a byte range using the read-only `mmap` LRU cache when `use_mmap: true`
+    # on Unix (single memcpy from mapped pages, zero `open`/`pread`/`close` syscalls),
+    # transparently falling back to regular file I/O for small or unmappable files.
+    def mmap_get_range(path : String, offset : Int64, length : Int64) : Bytes
+      full = resolve(path)
+      run_io do
+        mmap_get_range_unlocked(path, full, offset, length)
+      end
+    end
+
+    # Yields a read-only `Bytes` slice of the entire file at `path`.
+    # When `use_mmap: true` on Unix and the file meets `min_mmap_size` (and fits in `Int32`),
+    # yields directly into the cached `PROT_READ | MAP_PRIVATE` mapping with zero copies
+    # and holds a reference count for the duration of the block.
+    def with_mapped_slice(path : String, & : Bytes -> T) : T forall T
+      full = resolve(path)
+      if @use_mmap
+        entry = run_io { acquire_mmap_entry(full, path) }
+        if entry
+          if entry.size <= Int32::MAX.to_i64
             begin
-              File.open(full, "rb") do |f|
-                f.seek(start, IO::Seek::Set)
-                f.read_fully(result)
-              end
-            rescue File::NotFoundError
-              raise NotFoundError.new("Object not found in LocalObjectStore: #{path.inspect}")
+              return yield entry.to_slice
+            ensure
+              entry.release
             end
-            result
+          else
+            entry.release
           end
         end
       end
+      yield get(path)
+    end
+
+    # Zero-copy range variant of `#with_mapped_slice`: yields a read-only `Bytes`
+    # slice covering `[offset, offset + length)` directly from the cached mapping
+    # when `use_mmap: true`, or falls back to `#get_range`.
+    def with_mapped_range(path : String, offset : Int64, length : Int64, & : Bytes -> T) : T forall T
+      full = resolve(path)
+      if @use_mmap
+        entry = run_io { acquire_mmap_entry(full, path) }
+        if entry
+          begin
+            if length <= 0_i64
+              return yield Bytes.empty
+            end
+            start = offset < 0_i64 ? 0_i64 : offset
+            if start >= entry.size
+              return yield Bytes.empty
+            end
+            actual_len = Math.min(Math.min(length, entry.size - start), Int32::MAX.to_i64).to_i32
+            return yield entry.slice_at(start, actual_len)
+          ensure
+            entry.release
+          end
+        end
+      end
+      yield get_range(path, offset, length)
     end
 
     def head_size(path : String) : Int64
@@ -988,6 +1290,11 @@ module ObjectStore
     def open_read_io(path : String) : IO
       full = resolve(path)
       run_io do
+        if @use_mmap
+          if entry = acquire_mmap_entry(full, path)
+            next MmapReadIO.new(entry)
+          end
+        end
         begin
           File.open(full, "rb")
         rescue File::NotFoundError
@@ -1071,6 +1378,7 @@ module ObjectStore
           file.fsync if @durable
           file.close
           File.rename(tmp, full)
+          invalidate_mmap_full(full)
           fsync_parent_dir(full)
         end
       rescue ex
@@ -1102,6 +1410,8 @@ module ObjectStore
         unless from_full == to_full
           ensure_parent_dir(to_full)
           File.rename(from_full, to_full)
+          invalidate_mmap_full(from_full)
+          invalidate_mmap_full(to_full)
           fsync_parent_dir(to_full)
           from_dir = File.dirname(from_full)
           fsync_dir(from_dir) if from_dir != File.dirname(to_full)
@@ -1185,7 +1495,10 @@ module ObjectStore
       run_io do
         if File.exists?(full)
           File.delete(full)
+          invalidate_mmap_full(full)
           fsync_parent_dir(full)
+        else
+          invalidate_mmap_full(full)
         end
         nil
       end
@@ -1219,6 +1532,7 @@ module ObjectStore
           f.fsync if @durable
         end
         File.rename(tmp, full)
+        invalidate_mmap_full(full)
         fsync_parent_dir(full)
       rescue ex
         File.delete?(tmp)
@@ -1237,6 +1551,7 @@ module ObjectStore
         end
         begin
           File.link(tmp, full)
+          invalidate_mmap_full(full)
           fsync_parent_dir(full)
           true
         rescue File::AlreadyExistsError
@@ -1244,7 +1559,10 @@ module ObjectStore
         rescue ex : File::Error
           if ex.os_error.in?(Errno::EPERM, Errno::EOPNOTSUPP)
             created = put_if_absent_excl(full, data)
-            fsync_parent_dir(full) if created
+            if created
+              invalidate_mmap_full(full)
+              fsync_parent_dir(full)
+            end
             created
           else
             raise ex
@@ -1339,6 +1657,231 @@ module ObjectStore
         end
       {% end %}
       block.call
+    end
+
+    private def read_full_unlocked(logical_path : String, full : String) : Bytes
+      if @use_mmap
+        if entry = acquire_mmap_entry(full, logical_path)
+          begin
+            if entry.size <= Int32::MAX.to_i64
+              sz = entry.size.to_i32
+              return Bytes.empty if sz == 0
+              result = Bytes.new(sz)
+              Intrinsics.memcpy(result.to_unsafe.as(Void*), entry.ptr.as(Void*), sz.to_u64, false)
+              return result
+            end
+          ensure
+            entry.release
+          end
+        end
+      end
+      begin
+        File.read(full).to_slice
+      rescue File::NotFoundError
+        raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
+      end
+    end
+
+    private def mmap_get_range_unlocked(logical_path : String, full : String, offset : Int64, length : Int64) : Bytes
+      if @use_mmap
+        if entry = acquire_mmap_entry(full, logical_path)
+          begin
+            return Bytes.empty if length <= 0_i64
+            start = offset < 0_i64 ? 0_i64 : offset
+            return Bytes.empty if start >= entry.size
+            actual_len = Math.min(Math.min(length, entry.size - start), Int32::MAX.to_i64).to_i32
+            return Bytes.empty if actual_len <= 0
+            result = Bytes.new(actual_len)
+            Intrinsics.memcpy(result.to_unsafe.as(Void*), (entry.ptr + start).as(Void*), actual_len.to_u64, false)
+            return result
+          ensure
+            entry.release
+          end
+        end
+      end
+      get_range_file_unlocked(logical_path, full, offset, length)
+    end
+
+    private def get_range_file_unlocked(logical_path : String, full : String, offset : Int64, length : Int64) : Bytes
+      total = begin
+        File.size(full).to_i64
+      rescue File::NotFoundError
+        raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
+      end
+      if length <= 0_i64
+        Bytes.empty
+      else
+        start = offset < 0_i64 ? 0_i64 : offset
+        if start >= total
+          Bytes.empty
+        else
+          actual_len = Math.min(Math.min(length, total - start), Int32::MAX.to_i64).to_i32
+          result = Bytes.new(actual_len)
+          begin
+            File.open(full, "rb") do |f|
+              f.seek(start, IO::Seek::Set)
+              f.read_fully(result)
+            end
+          rescue File::NotFoundError
+            raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
+          end
+          result
+        end
+      end
+    end
+
+    {% if flag?(:unix) %}
+      @[AlwaysInline]
+      private def stat_mtime_ns(st : LibC::Stat) : Int64
+        {% if flag?(:darwin) %}
+          st.st_mtimespec.tv_sec.to_i64 * 1_000_000_000_i64 + st.st_mtimespec.tv_nsec.to_i64
+        {% else %}
+          st.st_mtim.tv_sec.to_i64 * 1_000_000_000_i64 + st.st_mtim.tv_nsec.to_i64
+        {% end %}
+      end
+    {% end %}
+
+    # Acquires a retained `MmapEntry` from the bounded LRU cache if `use_mmap: true`,
+    # verifying `(ino, size, mtime_ns)` against `stat(2)` so externally or internally
+    # overwritten/replaced files are never served stale. Returns `nil` when the file
+    # is below `min_mmap_size`, empty, non-regular, or on non-Unix platforms.
+    # Caller MUST call `entry.release` when done!
+    private def acquire_mmap_entry(full : String, logical_path : String) : MmapEntry?
+      {% if flag?(:unix) %}
+        return nil unless @use_mmap && @max_mmap_entries > 0 && !@closed.get
+
+        if LibC.stat(full, out st) != 0
+          errno = Errno.value
+          invalidate_mmap_full(full)
+          if errno == Errno::ENOENT || errno == Errno::ENOTDIR
+            raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
+          end
+          return nil
+        end
+
+        mode = st.st_mode & LibC::S_IFMT
+        if mode == LibC::S_IFDIR
+          invalidate_mmap_full(full)
+          raise NotFoundError.new("Object not found in LocalObjectStore (is a directory): #{logical_path.inspect}")
+        end
+        return nil unless mode == LibC::S_IFREG
+
+        size = st.st_size.to_i64
+        if size <= 0_i64 || size < @min_mmap_size
+          invalidate_mmap_full(full)
+          return nil
+        end
+
+        ino = st.st_ino.to_u64
+        mtime_ns = stat_mtime_ns(st)
+
+        stale : MmapEntry? = nil
+        hit : MmapEntry? = nil
+        @mmap_mutex.synchronize do
+          if cached = @mmap_cache[full]?
+            if cached.ino == ino && cached.size == size && cached.mtime_ns == mtime_ns
+              # Promote to MRU tail
+              @mmap_cache.delete(full)
+              @mmap_cache[full] = cached
+              cached.retain
+              hit = cached
+            else
+              @mmap_cache.delete(full)
+              stale = cached
+            end
+          end
+        end
+
+        if h = hit
+          @mmap_stats.hit!
+          return h
+        end
+        stale.try(&.release)
+
+        # Cache miss: open + fstat + mmap outside @mmap_mutex to avoid blocking other fibers.
+        fd = LibC.open(full, LibC::O_RDONLY)
+        if fd < 0
+          errno = Errno.value
+          if errno == Errno::ENOENT || errno == Errno::ENOTDIR
+            raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
+          end
+          return nil
+        end
+
+        new_entry : MmapEntry? = nil
+        begin
+          return nil if LibC.fstat(fd, out fst) != 0
+          fmode = fst.st_mode & LibC::S_IFMT
+          return nil unless fmode == LibC::S_IFREG
+          fsize = fst.st_size.to_i64
+          return nil if fsize <= 0_i64 || fsize < @min_mmap_size
+
+          mapped = LibC.mmap(
+            Pointer(Void).null,
+            fsize.to_u64,
+            LibC::PROT_READ,
+            LibC::MAP_PRIVATE,
+            fd,
+            0,
+          )
+          return nil if mapped == LibC::MAP_FAILED
+
+          new_entry = MmapEntry.new(
+            mapped.as(Pointer(UInt8)),
+            fsize,
+            stat_mtime_ns(fst),
+            fst.st_ino.to_u64,
+            @mmap_stats,
+          )
+        ensure
+          LibC.close(fd)
+        end
+
+        entry = new_entry || return nil
+        @mmap_stats.miss!
+
+        to_release = [] of MmapEntry
+        returned_entry : MmapEntry = entry
+        @mmap_mutex.synchronize do
+          if @closed.get
+            # Store closed while we were mapping; return directly without caching.
+            returned_entry = entry
+          elsif existing = @mmap_cache[full]?
+            if existing.ino == entry.ino && existing.size == entry.size && existing.mtime_ns == entry.mtime_ns
+              @mmap_cache.delete(full)
+              @mmap_cache[full] = existing
+              existing.retain
+              to_release << entry
+              returned_entry = existing
+            else
+              @mmap_cache.delete(full)
+              to_release << existing
+              while @mmap_cache.size >= @max_mmap_entries
+                _, ev = @mmap_cache.shift
+                to_release << ev
+                @mmap_stats.eviction!
+              end
+              @mmap_cache[full] = entry
+              entry.retain # 1 ref for cache, 1 ref for caller
+              returned_entry = entry
+            end
+          else
+            while @mmap_cache.size >= @max_mmap_entries
+              _, ev = @mmap_cache.shift
+              to_release << ev
+              @mmap_stats.eviction!
+            end
+            @mmap_cache[full] = entry
+            entry.retain # 1 ref for cache, 1 ref for caller
+            returned_entry = entry
+          end
+        end
+
+        to_release.each(&.release)
+        returned_entry
+      {% else %}
+        nil
+      {% end %}
     end
 
     private def ensure_parent_dir(full : String) : Nil

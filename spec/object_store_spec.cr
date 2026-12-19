@@ -686,3 +686,277 @@ describe "LocalObjectStore Isolated I/O Worker Pool" do
     end
   end
 end
+
+describe "LocalObjectStore Read-Only mmap LRU Cache" do
+  it "supports CRUD, get_range, mmap_get_range, with_mapped_slice, MmapReadIO, and small-file fallback" do
+    tmp_dir = File.tempname("querious_local_mmap_crud")
+    Dir.mkdir_p(tmp_dir)
+    local = ObjectStore::LocalObjectStore.new(
+      tmp_dir,
+      durable: false,
+      use_mmap: true,
+      max_mmap_entries: 8,
+      min_mmap_size: 4096_i64,
+    )
+    begin
+      local.use_mmap?.should be_true
+      local.max_mmap_entries.should eq(8)
+      local.min_mmap_size.should eq(4096_i64)
+
+      # Small file (< min_mmap_size) bypasses mmap cache cleanly
+      local.put("small.bin", "tiny-payload".to_slice)
+      String.new(local.get("small.bin")).should eq("tiny-payload")
+      String.new(local.get_range("small.bin", 5_i64, 7_i64)).should eq("payload")
+      local.with_mapped_slice("small.bin") { |s| String.new(s) }.should eq("tiny-payload")
+      local.mmap_cache_size.should eq(0)
+
+      # Empty file bypasses mmap cache cleanly
+      local.put("empty.bin", Bytes.empty)
+      local.get("empty.bin").should eq(Bytes.empty)
+      local.get_range("empty.bin", 0_i64, 16_i64).should eq(Bytes.empty)
+      local.mmap_cache_size.should eq(0)
+
+      # Large file (>= min_mmap_size) populates mmap cache and hits on subsequent reads
+      payload = Bytes.new(16 * 1024) { |i| ((i * 37 + 13) & 0xFF).to_u8 }
+      local.put("big/data.bin", payload)
+
+      local.get("big/data.bin").should eq(payload)
+      {% if flag?(:unix) %}
+        local.mmap_cache_size.should eq(1)
+        local.mmap_miss_count.should eq(1_i64)
+        local.mmap_hit_count.should eq(0_i64)
+      {% end %}
+
+      # get_range and mmap_get_range hit the cached mapping
+      local.get_range("big/data.bin", 100_i64, 256_i64).should eq(payload[100, 256])
+      local.mmap_get_range("big/data.bin", 16_000_i64, 1000_i64).should eq(payload[16_000, 384])
+      local.get_range("big/data.bin", 20_000_i64, 10_i64).should eq(Bytes.empty)
+      local.get_range("big/data.bin", 0_i64, 0_i64).should eq(Bytes.empty)
+      local.get_if_exists("big/data.bin").should eq(payload)
+      local.get_if_exists("big/missing.bin").should be_nil
+      expect_raises(ObjectStore::NotFoundError) { local.get("big/missing.bin") }
+      expect_raises(ObjectStore::NotFoundError) { local.get_range("big/missing.bin", 0_i64, 8_i64) }
+
+      # Zero-copy with_mapped_slice & with_mapped_range
+      local.with_mapped_slice("big/data.bin") do |slice|
+        slice.size.should eq(payload.size)
+        slice.should eq(payload)
+      end
+      local.with_mapped_range("big/data.bin", 4096_i64, 512_i64) do |slice|
+        slice.should eq(payload[4096, 512])
+      end
+
+      # open_read yields MmapReadIO supporting seek, read, read_byte, slice_at
+      local.open_read("big/data.bin") do |io|
+        {% if flag?(:unix) %}
+          io.should be_a(ObjectStore::LocalObjectStore::MmapReadIO)
+          mio = io.as(ObjectStore::LocalObjectStore::MmapReadIO)
+          mio.size.should eq(payload.size.to_i64)
+          mio.slice_at(500_i64, 64).should eq(payload[500, 64])
+        {% end %}
+        io.seek(-16, IO::Seek::End)
+        tail = Bytes.new(16)
+        io.read_fully(tail)
+        tail.should eq(payload[payload.size - 16, 16])
+        io.rewind
+        io.read_byte.should eq(payload[0])
+        expect_raises(IO::Error) { io.write("x".to_slice) }
+      end
+
+      {% if flag?(:unix) %}
+        local.mmap_hit_count.should be >= 6_i64
+      {% end %}
+
+      # RangeReadIO works transparently over mmap-backed LocalObjectStore
+      rio = ObjectStore::RangeReadIO.new(local, "big/data.bin", chunk_size: 2048, max_cached_chunks: 4)
+      begin
+        rio.size.should eq(payload.size.to_i64)
+        rio.seek(4090)
+        span = Bytes.new(300)
+        rio.read_fully(span)
+        span.should eq(payload[4090, 300])
+        rio.seek(-32, IO::Seek::End)
+        tail2 = Bytes.new(32)
+        rio.read_fully(tail2)
+        tail2.should eq(payload[payload.size - 32, 32])
+      ensure
+        rio.close
+      end
+    ensure
+      local.close
+      FileUtils.rm_rf(tmp_dir)
+    end
+  end
+
+  it "invalidates stale mappings on put, open_write, rename, external overwrite, and delete (safely waiting for active readers)" do
+    tmp_dir = File.tempname("querious_local_mmap_inval")
+    Dir.mkdir_p(tmp_dir)
+    local = ObjectStore::LocalObjectStore.new(
+      tmp_dir,
+      durable: false,
+      use_mmap: true,
+      max_mmap_entries: 16,
+      min_mmap_size: 4096_i64,
+    )
+    begin
+      v1 = Bytes.new(8192, 0x11_u8)
+      v2 = Bytes.new(8192, 0x22_u8)
+      v3 = Bytes.new(10_240, 0x33_u8)
+      v4 = Bytes.new(8192, 0x44_u8)
+
+      local.put("obj.bin", v1)
+      local.get_range("obj.bin", 0_i64, 16_i64).should eq(v1[0, 16])
+      {% if flag?(:unix) %}
+        local.mmap_cache_size.should eq(1)
+      {% end %}
+
+      # 1. Overwrite via put() while an active reader holds a mapped slice:
+      #    active reader continues seeing v1 safely; unmap happens once reader exits!
+      unmaps_before = local.mmap_unmap_count
+      local.with_mapped_slice("obj.bin") do |slice_v1|
+        local.put("obj.bin", v2)
+        {% if flag?(:unix) %}
+          # Cache entry was dropped, but refcount > 0 until block exits
+          local.mmap_cache_size.should eq(0)
+          local.mmap_unmap_count.should eq(unmaps_before)
+        {% end %}
+        slice_v1[0].should eq(0x11_u8)
+        slice_v1[8191].should eq(0x11_u8)
+      end
+      {% if flag?(:unix) %}
+        local.mmap_unmap_count.should eq(unmaps_before + 1_i64)
+      {% end %}
+      local.get_range("obj.bin", 0_i64, 16_i64).should eq(v2[0, 16])
+
+      # 2. Overwrite via open_write() invalidates cached mapping
+      local.open_write("obj.bin") { |io| io.write(v3) }
+      local.get("obj.bin").should eq(v3)
+      local.get_range("obj.bin", 9000_i64, 16_i64).should eq(v3[9000, 16])
+
+      # 3. External atomic file replacement on disk (bypassing LocalObjectStore)
+      #    is detected via stat (ino / size / mtime_ns) and never served stale!
+      full = local.resolve("obj.bin")
+      ext_tmp = "#{full}.external"
+      File.write(ext_tmp, v4)
+      File.rename(ext_tmp, full)
+      local.get_range("obj.bin", 0_i64, 16_i64).should eq(v4[0, 16])
+      local.get("obj.bin").should eq(v4)
+
+      # 4. rename() invalidates both source and destination
+      local.put("dest.bin", v1)
+      local.get_range("dest.bin", 0_i64, 8_i64).should eq(v1[0, 8])
+      local.rename("obj.bin", "dest.bin")
+      local.exists?("obj.bin").should be_false
+      local.get_range("dest.bin", 0_i64, 16_i64).should eq(v4[0, 16])
+
+      # 5. delete() evicts and unmaps entry
+      unmaps_before_del = local.mmap_unmap_count
+      local.delete("dest.bin")
+      {% if flag?(:unix) %}
+        local.mmap_cache_size.should eq(0)
+        local.mmap_unmap_count.should eq(unmaps_before_del + 1_i64)
+      {% end %}
+      expect_raises(ObjectStore::NotFoundError) { local.get_range("dest.bin", 0_i64, 8_i64) }
+    ensure
+      local.close
+      FileUtils.rm_rf(tmp_dir)
+    end
+  end
+
+  it "enforces bounded LRU eviction, unmaps on close, and handles concurrent readers safely" do
+    tmp_dir = File.tempname("querious_local_mmap_lru")
+    Dir.mkdir_p(tmp_dir)
+    local = ObjectStore::LocalObjectStore.new(
+      tmp_dir,
+      durable: false,
+      use_mmap: true,
+      max_mmap_entries: 2,
+      min_mmap_size: 4096_i64,
+    )
+    begin
+      a = Bytes.new(4096, 0xAA_u8)
+      b = Bytes.new(4096, 0xBB_u8)
+      c = Bytes.new(4096, 0xCC_u8)
+      local.put("a.bin", a)
+      local.put("b.bin", b)
+      local.put("c.bin", c)
+
+      # Populate A, then B (cache = [A, B])
+      local.get_range("a.bin", 0_i64, 4_i64).should eq(a[0, 4])
+      local.get_range("b.bin", 0_i64, 4_i64).should eq(b[0, 4])
+      # Touch A again -> promotes A to MRU (cache = [B, A])
+      local.get_range("a.bin", 10_i64, 4_i64).should eq(a[10, 4])
+      # Load C -> evicts B (cache = [A, C])
+      local.get_range("c.bin", 0_i64, 4_i64).should eq(c[0, 4])
+
+      {% if flag?(:unix) %}
+        local.mmap_cache_size.should eq(2)
+        local.mmap_eviction_count.should eq(1_i64)
+        local.mmap_unmap_count.should eq(1_i64)
+
+        # A must still be a cache hit!
+        misses_before_a = local.mmap_miss_count
+        local.get_range("a.bin", 20_i64, 4_i64).should eq(a[20, 4])
+        local.mmap_miss_count.should eq(misses_before_a)
+
+        # B was evicted and must be a miss (evicting C)!
+        local.get_range("b.bin", 20_i64, 4_i64).should eq(b[20, 4])
+        local.mmap_miss_count.should eq(misses_before_a + 1_i64)
+        local.mmap_eviction_count.should eq(2_i64)
+      {% end %}
+
+      # Concurrent multi-fiber reads across LRU evictions
+      workers = 12
+      done = Channel(Exception?).new(workers)
+      {% if flag?(:execution_context) %}
+        ctx = Fiber::ExecutionContext::Parallel.new("mmap-lru-spec", maximum: 4)
+      {% end %}
+      workers.times do |i|
+        work = -> do
+          err : Exception? = nil
+          begin
+            names = ["a.bin", "b.bin", "c.bin"]
+            expected = [0xAA_u8, 0xBB_u8, 0xCC_u8]
+            20.times do |step|
+              idx = (i + step) % 3
+              slice = local.get_range(names[idx], (step * 64).to_i64, 64_i64)
+              slice.size.should eq(64)
+              slice[0].should eq(expected[idx])
+              local.with_mapped_slice(names[idx]) do |ms|
+                ms.size.should eq(4096)
+                ms[4095].should eq(expected[idx])
+              end
+            end
+          rescue ex
+            err = ex
+          ensure
+            done.send(err)
+          end
+        end
+        {% if flag?(:execution_context) %}
+          ctx.spawn { work.call }
+        {% else %}
+          spawn { work.call }
+        {% end %}
+      end
+      workers.times do
+        if err = done.receive
+          raise err
+        end
+      end
+
+      # close() unmaps every remaining cached entry
+      cached_before_close = local.mmap_cache_size
+      unmaps_before_close = local.mmap_unmap_count
+      local.close
+      local.closed?.should be_true
+      local.mmap_cache_size.should eq(0)
+      {% if flag?(:unix) %}
+        local.mmap_unmap_count.should eq(unmaps_before_close + cached_before_close.to_i64)
+      {% end %}
+    ensure
+      local.close
+      FileUtils.rm_rf(tmp_dir)
+    end
+  end
+end

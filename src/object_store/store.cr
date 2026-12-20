@@ -1493,13 +1493,9 @@ module ObjectStore
     def delete(path : String) : Nil
       full = resolve(path)
       run_io do
-        if File.exists?(full)
-          File.delete(full)
-          invalidate_mmap_full(full)
-          fsync_parent_dir(full)
-        else
-          invalidate_mmap_full(full)
-        end
+        deleted = File.delete?(full)
+        invalidate_mmap_full(full)
+        fsync_parent_dir(full) if deleted
         nil
       end
     end
@@ -1574,30 +1570,53 @@ module ObjectStore
     end
 
     private def stat_meta_unlocked(logical_path : String, full : String) : ObjectMeta
-      info = begin
-        File.info(full)
-      rescue File::NotFoundError
-        raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
-      end
-      if info.directory?
-        raise NotFoundError.new("Object not found in LocalObjectStore (is a directory): #{logical_path.inspect}")
-      end
-      size = info.size.to_i64
-      mtime = info.modification_time
-      inode = 0_u64
       {% if flag?(:unix) %}
-        if LibC.stat(full, out st) == 0
-          inode = st.st_ino.to_u64
+        if LibC.stat(full, out st) != 0
+          errno = Errno.value
+          if errno == Errno::ENOENT || errno == Errno::ENOTDIR
+            raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
+          end
+          raise File::Error.from_os_error("Unable to stat file", errno, file: full)
         end
+        if (st.st_mode & LibC::S_IFMT) == LibC::S_IFDIR
+          raise NotFoundError.new("Object not found in LocalObjectStore (is a directory): #{logical_path.inspect}")
+        end
+        size = st.st_size.to_i64
+        inode = st.st_ino.to_u64
+        mtime_ns = stat_mtime_ns(st)
+        {% if flag?(:darwin) %}
+          mtime = Time.unix(st.st_mtimespec.tv_sec.to_i64) + st.st_mtimespec.tv_nsec.to_i64.nanoseconds
+        {% else %}
+          mtime = Time.unix(st.st_mtim.tv_sec.to_i64) + st.st_mtim.tv_nsec.to_i64.nanoseconds
+        {% end %}
+        etag = "\"#{inode}-#{mtime_ns}-#{size}\""
+        ObjectMeta.new(
+          path: logical_path,
+          size: size,
+          last_modified: mtime,
+          e_tag: etag,
+          version: nil,
+        )
+      {% else %}
+        info = begin
+          File.info(full)
+        rescue File::NotFoundError
+          raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
+        end
+        if info.directory?
+          raise NotFoundError.new("Object not found in LocalObjectStore (is a directory): #{logical_path.inspect}")
+        end
+        size = info.size.to_i64
+        mtime = info.modification_time
+        etag = "\"0-#{mtime.to_unix_ns}-#{size}\""
+        ObjectMeta.new(
+          path: logical_path,
+          size: size,
+          last_modified: mtime,
+          e_tag: etag,
+          version: nil,
+        )
       {% end %}
-      etag = "\"#{inode}-#{mtime.to_unix_ns}-#{size}\""
-      ObjectMeta.new(
-        path: logical_path,
-        size: size,
-        last_modified: mtime,
-        e_tag: etag,
-        version: nil,
-      )
     end
 
     private def collect_files_recursive(
@@ -1703,30 +1722,20 @@ module ObjectStore
     end
 
     private def get_range_file_unlocked(logical_path : String, full : String, offset : Int64, length : Int64) : Bytes
-      total = begin
-        File.size(full).to_i64
-      rescue File::NotFoundError
-        raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
-      end
-      if length <= 0_i64
-        Bytes.empty
-      else
-        start = offset < 0_i64 ? 0_i64 : offset
-        if start >= total
-          Bytes.empty
-        else
+      begin
+        File.open(full, "rb") do |f|
+          return Bytes.empty if length <= 0_i64
+          total = f.size.to_i64
+          start = offset < 0_i64 ? 0_i64 : offset
+          return Bytes.empty if start >= total
           actual_len = Math.min(Math.min(length, total - start), Int32::MAX.to_i64).to_i32
           result = Bytes.new(actual_len)
-          begin
-            File.open(full, "rb") do |f|
-              f.seek(start, IO::Seek::Set)
-              f.read_fully(result)
-            end
-          rescue File::NotFoundError
-            raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
-          end
+          f.seek(start, IO::Seek::Set)
+          f.read_fully(result)
           result
         end
+      rescue File::NotFoundError
+        raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
       end
     end
 

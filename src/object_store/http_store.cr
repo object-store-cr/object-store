@@ -1,6 +1,7 @@
 require "http/client"
 require "json"
 require "openssl"
+require "sync"
 require "uri"
 require "./store"
 require "./range_read_io"
@@ -51,7 +52,7 @@ module ObjectStore
     getter max_redirects : Int32
     getter max_pool_size : Int32
 
-    @pool_mutex = Mutex.new
+    @pool_mutex = Sync::Mutex.new
     @pool = Hash(OriginKey, Array(HTTP::Client)).new
     @closed = Atomic(Bool).new(false)
 

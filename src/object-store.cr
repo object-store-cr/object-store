@@ -1,4 +1,8 @@
 require "./object_store/store"
+require "./object_store/multipart"
 require "./object_store/range_read_io"
+require "./object_store/memory_store"
+require "./object_store/local_store"
+require "./object_store/registry"
 require "./object_store/http_store"
 require "./object_store/caching_store"

@@ -1,6 +1,8 @@
 require "digest/sha256"
 require "file_utils"
 require "random/secure"
+require "sync"
+require "wait_group"
 require "./store"
 require "./range_read_io"
 
@@ -105,56 +107,29 @@ module ObjectStore
     end
 
     private class InFlightBlock
-      @mutex = Mutex.new
-      @done = false
+      @wg = WaitGroup.new(1)
+      @completed = Atomic(Bool).new(false)
       @data : Bytes? = nil
       @error : Exception? = nil
-      @waiters = [] of Channel(Nil)
 
       def wait : Bytes
-        ch : Channel(Nil)? = nil
-        @mutex.synchronize do
-          if @done
-            if err = @error
-              raise err
-            end
-            return @data.not_nil!
-          end
-          c = Channel(Nil).new(1)
-          @waiters << c
-          ch = c
+        @wg.wait
+        if err = @error
+          raise err
         end
-        ch.not_nil!.receive
-        @mutex.synchronize do
-          if err = @error
-            raise err
-          end
-          @data.not_nil!
-        end
+        @data.not_nil!
       end
 
       def finish(data : Bytes) : Nil
-        waiters = @mutex.synchronize do
-          return if @done
-          @done = true
-          @data = data
-          w = @waiters.dup
-          @waiters.clear
-          w
-        end
-        waiters.each(&.send(nil))
+        return if @completed.swap(true)
+        @data = data
+        @wg.done
       end
 
       def fail(ex : Exception) : Nil
-        waiters = @mutex.synchronize do
-          return if @done
-          @done = true
-          @error = ex
-          w = @waiters.dup
-          @waiters.clear
-          w
-        end
-        waiters.each(&.send(nil))
+        return if @completed.swap(true)
+        @error = ex
+        @wg.done
       end
     end
 
@@ -171,8 +146,8 @@ module ObjectStore
     getter? copy_on_read : Bool
 
     @mutable_path_matcher : Proc(String, Bool)?
-    @mutex = Mutex.new
-    @mutation_epoch : UInt64 = 0_u64
+    @mutex = Sync::Mutex.new
+    @mutation_epoch = Atomic(UInt64).new(0_u64)
     @head_cache = Hash(String, HeadEntry).new
     @meta_cache = Hash(String, MetaEntry).new
 
@@ -443,7 +418,7 @@ module ObjectStore
                   disk_hit_node = dnode
                   disk_hit_dpath = dnode.disk_path
                   disk_hit_size = dnode.size
-                  disk_hit_epoch = @mutation_epoch
+                  disk_hit_epoch = @mutation_epoch.get(:acquire)
                   if dnode.fd >= 0 && !dnode.fd_closing
                     dnode.fd_readers += 1
                     disk_hit_fd = dnode.fd
@@ -610,7 +585,7 @@ module ObjectStore
       obj_dkey = need_obj_dkey ? object_disk_key(path) : nil
 
       @mutex.synchronize do
-        @mutation_epoch &+= 1_u64
+        @mutation_epoch.add(1_u64)
         @head_cache.delete(path)
         @meta_cache.delete(path)
         @in_flight_blocks.reject! { |k, _| k.path == path } unless @in_flight_blocks.empty?
@@ -655,7 +630,7 @@ module ObjectStore
       to_unlink = [] of String
       fds_to_close = [] of Int32
       @mutex.synchronize do
-        @mutation_epoch &+= 1_u64
+        @mutation_epoch.add(1_u64)
         @head_cache.clear
         @meta_cache.clear
         @mem_by_path.clear
@@ -722,7 +697,7 @@ module ObjectStore
     end
 
     private def current_mutation_epoch : UInt64
-      @mutex.synchronize { @mutation_epoch }
+      @mutation_epoch.get(:acquire)
     end
 
     private def disk_enabled? : Bool
@@ -802,7 +777,7 @@ module ObjectStore
               disk_hit_node = dnode
               disk_hit_dpath = dnode.disk_path
               disk_hit_size = dnode.size
-              epoch = @mutation_epoch
+              epoch = @mutation_epoch.get(:acquire)
               if dnode.fd >= 0 && !dnode.fd_closing
                 dnode.fd_readers += 1
                 disk_hit_fd = dnode.fd
@@ -817,7 +792,7 @@ module ObjectStore
         @in_flight_blocks[key] = f
         flight = f
         leader = true
-        epoch = @mutation_epoch
+        epoch = @mutation_epoch.get(:acquire)
         nil
       end
 
@@ -863,7 +838,7 @@ module ObjectStore
           @in_flight_blocks[key] = f
           flight = f
           leader = true
-          epoch = @mutation_epoch
+          epoch = @mutation_epoch.get(:acquire)
         end
         nil
       end
@@ -956,7 +931,7 @@ module ObjectStore
       return unless should_cache
 
       @mutex.synchronize do
-        return if expected_epoch && @mutation_epoch != expected_epoch
+        return if expected_epoch && @mutation_epoch.get(:acquire) != expected_epoch
         @head_cache.delete(path)
         while @head_cache.size >= @max_head_entries
           @head_cache.shift
@@ -985,7 +960,7 @@ module ObjectStore
       return unless should_cache
 
       @mutex.synchronize do
-        return if expected_epoch && @mutation_epoch != expected_epoch
+        return if expected_epoch && @mutation_epoch.get(:acquire) != expected_epoch
         @meta_cache.delete(path)
         while @meta_cache.size >= @max_head_entries
           @meta_cache.shift
@@ -1106,7 +1081,7 @@ module ObjectStore
     private def store_mem_locked(path : String, block_idx : Int64, data : Bytes, expires_at : Time::Instant?, expected_epoch : UInt64? = nil) : Nil
       size = data.size.to_i64
       return if @max_memory_bytes <= 0_i64 || size > @max_memory_bytes
-      return if expected_epoch && @mutation_epoch != expected_epoch
+      return if expected_epoch && @mutation_epoch.get(:acquire) != expected_epoch
 
       pmap = mem_map_for_path_locked(path)
       if pmap
@@ -1436,7 +1411,7 @@ module ObjectStore
             node.fd = -1
           end
         elsif opened_fd >= 0
-          if @disk_entries[node.disk_key]?.same?(node) && @mutation_epoch == epoch
+          if @disk_entries[node.disk_key]?.same?(node) && @mutation_epoch.get(:acquire) == epoch
             unless attach_fd_locked(node, opened_fd, fds_to_close)
               fds_to_close << opened_fd
             end
@@ -1534,7 +1509,7 @@ module ObjectStore
       size = data.size.to_i64
       return if size > @max_disk_bytes || !disk_enabled?
 
-      epoch = expected_epoch || @mutex.synchronize { @mutation_epoch }
+      epoch = expected_epoch || @mutation_epoch.get(:acquire)
 
       dpath = disk_path_for(disk_key)
       parent = File.dirname(dpath)
@@ -1560,7 +1535,7 @@ module ObjectStore
       fds_to_close = [] of Int32
       stale = false
       @mutex.synchronize do
-        if @mutation_epoch != epoch
+        if @mutation_epoch.get(:acquire) != epoch
           stale = true
         else
           begin

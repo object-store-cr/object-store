@@ -16,7 +16,7 @@ Add this to your application's `shard.yml`:
 ```yaml
 dependencies:
   object-store:
-    github: querious-cr/object-store
+    github: object-store-cr/object-store
     branch: main
 ```
 

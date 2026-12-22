@@ -133,7 +133,7 @@ module ObjectStore
     def copy(from : String, to : String) : Nil
       @lock.write do
         src = @objects[from]? || raise NotFoundError.new("Object not found in MemoryObjectStore: #{from.inspect}")
-        store_locked(to, copy_bytes(src.data))
+        store_locked(to, src.data)
       end
     end
 
@@ -143,7 +143,7 @@ module ObjectStore
         if @objects.has_key?(to)
           raise PreconditionFailedError.new("Destination already exists in MemoryObjectStore: #{to.inspect}")
         end
-        store_locked(to, copy_bytes(src.data))
+        store_locked(to, src.data)
       end
     end
 
@@ -151,14 +151,19 @@ module ObjectStore
       @lock.write do
         src = @objects[from]? || raise NotFoundError.new("Object not found in MemoryObjectStore: #{from.inspect}")
         return if from == to
-        store_locked(to, copy_bytes(src.data))
+        store_locked(to, src.data)
         @objects.delete(from)
       end
     end
 
     def list(prefix : String = "") : Array(String)
       @lock.read do
-        @objects.keys.select(&.starts_with?(prefix)).sort!
+        results = [] of String
+        @objects.each_key do |key|
+          results << key if prefix.empty? || key.starts_with?(prefix)
+        end
+        results.sort!
+        results
       end
     end
 

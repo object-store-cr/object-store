@@ -234,6 +234,39 @@ describe "LocalObjectStore Durability & Atomic CAS" do
       FileUtils.rm_rf(tmp_dir)
     end
   end
+
+  it "returns writable Bytes from get, raises NotFoundError on directories, and handles non-normalized list_with_delimiter prefixes" do
+    tmp_dir = File.tempname("querious_local_regressions")
+    Dir.mkdir_p(tmp_dir)
+    begin
+      local = ObjectStore::LocalObjectStore.new(tmp_dir, durable: false)
+      local.put("tree/root.txt", "hello".to_slice)
+      local.put("tree/foo/a.txt", "alpha".to_slice)
+      local.put("tree/foobar.txt", "fb".to_slice)
+
+      # Returned Bytes must be writable (not read-only String slice)
+      buf = local.get("tree/root.txt")
+      buf.read_only?.should be_false
+      buf[0] = 'H'.ord.to_u8
+      String.new(buf).should eq("Hello")
+
+      # Directory path raises NotFoundError instead of EISDIR
+      expect_raises(ObjectStore::NotFoundError) { local.get("tree/foo") }
+      expect_raises(ObjectStore::NotFoundError) { local.get_range("tree/foo", 0_i64, 4_i64) }
+      expect_raises(ObjectStore::NotFoundError) { local.rename("tree/foo", "tree/bar") }
+
+      # Non-normalized prefix and partial prefix in list_with_delimiter
+      lr_dot = local.list_with_delimiter("./tree/")
+      lr_dot.objects.map(&.path).should eq(["tree/foobar.txt", "tree/root.txt"])
+      lr_dot.common_prefixes.should eq(["tree/foo/"])
+
+      lr_partial = local.list_with_delimiter("tree/foo")
+      lr_partial.objects.map(&.path).should eq(["tree/foobar.txt"])
+      lr_partial.common_prefixes.should eq(["tree/foo/"])
+    ensure
+      FileUtils.rm_rf(tmp_dir)
+    end
+  end
 end
 
 describe ObjectStore::RangeReadIO do
@@ -345,6 +378,34 @@ describe ObjectStore::RangeReadIO do
     io.closed?.should be_true
     io.cached_chunks.should eq(0)
     expect_raises(IO::Error) { io.read(Bytes.new(4)) }
+  end
+
+  it "validates size >= 0 and guards skip against Int64 overflow" do
+    backing = CountingObjectStore.new
+    backing.put("small.bin", "0123456789".to_slice)
+
+    expect_raises(ArgumentError) do
+      ObjectStore::RangeReadIO.new(backing, "small.bin", size: -1_i64)
+    end
+
+    io = ObjectStore::RangeReadIO.new(backing, "small.bin")
+    begin
+      io.skip(0)
+      io.pos.should eq(0_i64)
+      io.skip(4)
+      io.pos.should eq(4_i64)
+
+      # Skipping Int64::MAX from pos > 0 must raise IO::EOFError without Int64 overflow
+      expect_raises(IO::EOFError) { io.skip(Int64::MAX) }
+      io.pos.should eq(4_i64)
+
+      io.skip(6)
+      io.pos.should eq(10_i64)
+      io.skip(0)
+      expect_raises(IO::EOFError) { io.skip(1) }
+    ensure
+      io.close
+    end
   end
 end
 
@@ -476,6 +537,47 @@ describe ObjectStore::HttpObjectStore do
       observed_auth.should_not be_empty
       observed_auth.all? { |t| t == "tok-42" }.should be_true
     ensure
+      server.close
+      done.receive
+    end
+  end
+
+  it "raises ObjectStore::Error on 403/500 in exists? and list instead of swallowing errors" do
+    server = HTTP::Server.new do |ctx|
+      case ctx.request.path
+      when "/forbidden.txt"
+        ctx.response.status_code = 403
+        ctx.response.print("Forbidden") unless ctx.request.method == "HEAD"
+      when "/broken.txt"
+        ctx.response.status_code = 500
+        ctx.response.print("Internal Server Error") unless ctx.request.method == "HEAD"
+      when "/"
+        ctx.response.status_code = 500
+        ctx.response.print("List failed") unless ctx.request.method == "HEAD"
+      else
+        ctx.response.status_code = 404
+      end
+    end
+
+    addr = server.bind_tcp("127.0.0.1", 0)
+    done = Channel(Nil).new(1)
+    spawn do
+      begin
+        server.listen
+      rescue IO::Error
+      ensure
+        done.send(nil)
+      end
+    end
+
+    store = ObjectStore::HttpObjectStore.new("http://127.0.0.1:#{addr.port}", max_retries: 0)
+    begin
+      store.exists?("missing.txt").should be_false
+      expect_raises(ObjectStore::Error, /403/) { store.exists?("forbidden.txt") }
+      expect_raises(ObjectStore::Error, /500/) { store.exists?("broken.txt") }
+      expect_raises(ObjectStore::Error, /500/) { store.list }
+    ensure
+      store.close
       server.close
       done.receive
     end

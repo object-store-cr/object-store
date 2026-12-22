@@ -36,7 +36,9 @@ module ObjectStore
     DEFAULT_MAX_OPEN_DISK_FDS      = 128
 
     private WHOLE_OBJECT_BLOCK_IDX = -1_i64
+    private MUTATION_EPOCH_STRIPES =    256
 
+    private alias EpochSnapshot = {UInt64, UInt64}
     private record MemKey, path : String, block_idx : Int64
     private record HeadEntry, size : Int64, expires_at : Time::Instant?
     private record MetaEntry, meta : ObjectMeta, expires_at : Time::Instant?
@@ -84,6 +86,7 @@ module ObjectStore
 
     private class DiskNode
       property disk_key : String
+      property path_hash : String
       property path : String?
       property block_idx : Int64?
       property disk_path : String
@@ -98,11 +101,26 @@ module ObjectStore
 
       def initialize(
         @disk_key : String,
+        @path_hash : String,
         @path : String?,
         @block_idx : Int64?,
         @disk_path : String,
         @size : Int64,
       )
+      end
+    end
+
+    private class EpochStripe
+      @epoch = Atomic(UInt64).new(0_u64)
+
+      @[AlwaysInline]
+      def get : UInt64
+        @epoch.get(:acquire)
+      end
+
+      @[AlwaysInline]
+      def bump : UInt64
+        @epoch.add(1_u64)
       end
     end
 
@@ -147,7 +165,8 @@ module ObjectStore
 
     @mutable_path_matcher : Proc(String, Bool)?
     @mutex = Sync::Mutex.new
-    @mutation_epoch = Atomic(UInt64).new(0_u64)
+    @mutation_epochs = StaticArray(EpochStripe, 256).new { EpochStripe.new }
+    @clear_epoch = Atomic(UInt64).new(0_u64)
     @head_cache = Hash(String, HeadEntry).new
     @meta_cache = Hash(String, MetaEntry).new
 
@@ -162,12 +181,14 @@ module ObjectStore
 
     @disk_entries = Hash(String, DiskNode).new
     @disk_by_path = Hash(String, Hash(Int64, DiskNode)).new
+    @unmapped_by_path_hash = Hash(String, Hash(String, DiskNode)).new
     @last_disk_path : String? = nil
     @last_disk_map : Hash(Int64, DiskNode)? = nil
     @disk_head : DiskNode? = nil
     @disk_tail : DiskNode? = nil
     @unmapped_disk_entries = 0
     @disk_used_bytes = 0_i64
+    @unlink_seq = 0_u64
 
     @fd_head : DiskNode? = nil
     @fd_tail : DiskNode? = nil
@@ -273,7 +294,7 @@ module ObjectStore
       end
 
       @cache_misses.add(1_i64)
-      epoch = current_mutation_epoch
+      epoch = current_mutation_epoch(path)
       size = @inner.head_size(path)
       store_head(path, size, expected_epoch: epoch)
       size
@@ -291,7 +312,7 @@ module ObjectStore
       end
 
       @cache_misses.add(1_i64)
-      epoch = current_mutation_epoch
+      epoch = current_mutation_epoch(path)
       meta = @inner.head(path)
       store_meta(path, meta, expected_epoch: epoch)
       store_head(path, meta.size, expected_epoch: epoch)
@@ -310,7 +331,7 @@ module ObjectStore
       end
 
       immutable = !mutable_path?(path)
-      epoch = current_mutation_epoch
+      epoch = current_mutation_epoch(path)
       if immutable && disk_enabled?
         if disk_data = read_disk_for_key(path, WHOLE_OBJECT_BLOCK_IDX, store_in_ram_up_to: @max_object_cache_bytes, expected_epoch: epoch)
           @disk_hits.add(1_i64)
@@ -338,7 +359,7 @@ module ObjectStore
       end
 
       immutable = !mutable_path?(path)
-      epoch = current_mutation_epoch
+      epoch = current_mutation_epoch(path)
       if immutable && disk_enabled?
         if disk_data = read_disk_for_key(path, WHOLE_OBJECT_BLOCK_IDX, store_in_ram_up_to: @max_object_cache_bytes, expected_epoch: epoch)
           @disk_hits.add(1_i64)
@@ -363,7 +384,10 @@ module ObjectStore
     end
 
     def get_range(path : String, offset : Int64, length : Int64) : Bytes
-      return Bytes.empty if length <= 0_i64
+      if length <= 0_i64
+        head_size(path)
+        return Bytes.empty
+      end
 
       custom_never_cache = !@never_cache_matcher.nil?
       if custom_never_cache && never_cache_path?(path)
@@ -387,7 +411,7 @@ module ObjectStore
         disk_hit_fd = -1
         disk_hit_dpath = ""
         disk_hit_size = 0_i64
-        disk_hit_epoch = 0_u64
+        disk_hit_epoch = {0_u64, 0_u64}
         single_blk = first_block == last_block
         two_blks = last_block == first_block + 1_i64
 
@@ -418,7 +442,7 @@ module ObjectStore
                   disk_hit_node = dnode
                   disk_hit_dpath = dnode.disk_path
                   disk_hit_size = dnode.size
-                  disk_hit_epoch = @mutation_epoch.get(:acquire)
+                  disk_hit_epoch = current_mutation_epoch(path)
                   if dnode.fd >= 0 && !dnode.fd_closing
                     dnode.fd_readers += 1
                     disk_hit_fd = dnode.fd
@@ -470,7 +494,8 @@ module ObjectStore
         return slice_from_block(block_data, start, first_block, bsize, length)
       end
 
-      initial_cap = Math.min(length, 64_i64 * 1024 * 1024).to_i32
+      max_initial_cap = Math.max(@block_size.to_i64 * 4_i64, 256_i64 * 1024)
+      initial_cap = Math.min(length, max_initial_cap).to_i32
       buf_io = IO::Memory.new(initial_cap)
       remaining = length
       cur_pos = start
@@ -501,17 +526,38 @@ module ObjectStore
     end
 
     def open_write(path : String, &) : Nil
-      upload = @inner.put_multipart(path)
-      io = MultipartWriteIO.new(upload)
+      nested : Array(CachingObjectStore)? = nil
+      target : ObjectStore = @inner
+      while target.is_a?(CachingObjectStore)
+        (nested ||= [] of CachingObjectStore) << target
+        target = target.inner
+      end
       begin
-        yield io
-        io.flush
-        upload.complete
-      rescue ex
-        upload.abort unless upload.closed?
-        raise ex
+        {% begin %}
+          case target
+          {% for t in ObjectStore.includers %}
+            {% unless t.module? || t.visibility == :private || t <= CachingObjectStore %}
+            when {{t}}
+              target.open_write(path) { |io| yield io }
+            {% end %}
+          {% end %}
+          else
+            upload = target.put_multipart(path)
+            io = MultipartWriteIO.new(upload)
+            begin
+              yield io
+              io.flush
+              upload.complete
+            rescue ex
+              upload.abort unless upload.closed?
+              raise ex
+            ensure
+              io.close
+            end
+          end
+        {% end %}
       ensure
-        io.close
+        nested.try(&.each(&.invalidate(path)))
         invalidate(path)
       end
     end
@@ -527,7 +573,7 @@ module ObjectStore
 
     def put_if_absent(path : String, data : Bytes) : Bool
       created = @inner.put_if_absent(path, data)
-      invalidate(path)
+      invalidate(path) if created
       created
     end
 
@@ -581,11 +627,11 @@ module ObjectStore
     def invalidate(path : String) : Nil
       to_unlink = [] of String
       fds_to_close = [] of Int32
-      need_obj_dkey = disk_enabled? && @mutex.synchronize { @unmapped_disk_entries > 0 }
-      obj_dkey = need_obj_dkey ? object_disk_key(path) : nil
+      need_phash = disk_enabled? && @mutex.synchronize { @unmapped_disk_entries > 0 }
+      phash = need_phash ? path_hash_for(path) : nil
 
       @mutex.synchronize do
-        @mutation_epoch.add(1_u64)
+        @mutation_epochs[epoch_stripe_index(path)].bump
         @head_cache.delete(path)
         @meta_cache.delete(path)
         @in_flight_blocks.reject! { |k, _| k.path == path } unless @in_flight_blocks.empty?
@@ -613,10 +659,15 @@ module ObjectStore
           end
         end
 
-        # Also remove a warm-start whole-object disk entry if not yet mapped in @disk_by_path.
-        if dkey = obj_dkey
-          if node = @disk_entries.delete(dkey)
-            remove_disk_node_locked(node, to_unlink, fds_to_close, remove_from_path_map: true)
+        # Also remove ALL warm-start whole-object and block disk entries for `path`
+        # that have not yet been mapped into @disk_by_path.
+        if ph = phash
+          if hmap = @unmapped_by_path_hash.delete(ph)
+            hmap.each_value do |node|
+              if @disk_entries.delete(node.disk_key)
+                remove_disk_node_locked(node, to_unlink, fds_to_close, remove_from_path_map: false, remove_from_unmapped: false)
+              end
+            end
           end
         end
       end
@@ -630,7 +681,7 @@ module ObjectStore
       to_unlink = [] of String
       fds_to_close = [] of Int32
       @mutex.synchronize do
-        @mutation_epoch.add(1_u64)
+        @clear_epoch.add(1_u64)
         @head_cache.clear
         @meta_cache.clear
         @mem_by_path.clear
@@ -643,11 +694,12 @@ module ObjectStore
         @memory_used_bytes = 0_i64
 
         @disk_entries.each_value do |node|
-          to_unlink << node.disk_path
+          stage_unlink_locked(node.disk_path, to_unlink)
           close_disk_node_fd_locked(node, fds_to_close)
         end
         @disk_entries.clear
         @disk_by_path.clear
+        @unmapped_by_path_hash.clear
         @last_disk_path = nil
         @last_disk_map = nil
         @disk_head = nil
@@ -696,8 +748,20 @@ module ObjectStore
         path.includes?(".tombstone")
     end
 
-    private def current_mutation_epoch : UInt64
-      @mutation_epoch.get(:acquire)
+    @[AlwaysInline]
+    private def epoch_stripe_index(path : String) : Int32
+      (path.hash & (MUTATION_EPOCH_STRIPES - 1).to_u64).to_i32
+    end
+
+    @[AlwaysInline]
+    private def current_mutation_epoch(path : String) : EpochSnapshot
+      {@mutation_epochs[epoch_stripe_index(path)].get, @clear_epoch.get(:acquire)}
+    end
+
+    @[AlwaysInline]
+    private def epoch_matches?(path : String, expected : EpochSnapshot) : Bool
+      @mutation_epochs[epoch_stripe_index(path)].get == expected[0] &&
+        @clear_epoch.get(:acquire) == expected[1]
     end
 
     private def disk_enabled? : Bool
@@ -752,7 +816,7 @@ module ObjectStore
       key = MemKey.new(path, block_idx)
       leader = false
       flight : InFlightBlock? = nil
-      epoch = 0_u64
+      epoch = {0_u64, 0_u64}
 
       disk_hit_node : DiskNode? = nil
       disk_hit_fd = -1
@@ -777,7 +841,7 @@ module ObjectStore
               disk_hit_node = dnode
               disk_hit_dpath = dnode.disk_path
               disk_hit_size = dnode.size
-              epoch = @mutation_epoch.get(:acquire)
+              epoch = current_mutation_epoch(path)
               if dnode.fd >= 0 && !dnode.fd_closing
                 dnode.fd_readers += 1
                 disk_hit_fd = dnode.fd
@@ -792,7 +856,7 @@ module ObjectStore
         @in_flight_blocks[key] = f
         flight = f
         leader = true
-        epoch = @mutation_epoch.get(:acquire)
+        epoch = current_mutation_epoch(path)
         nil
       end
 
@@ -822,7 +886,7 @@ module ObjectStore
     private def fetch_block_after_disk_miss(key : MemKey, path : String, block_idx : Int64, immutable : Bool) : Bytes
       leader = false
       flight : InFlightBlock? = nil
-      epoch = 0_u64
+      epoch = {0_u64, 0_u64}
 
       cached_hit : Bytes? = @mutex.synchronize do
         if @max_memory_bytes > 0_i64
@@ -838,7 +902,7 @@ module ObjectStore
           @in_flight_blocks[key] = f
           flight = f
           leader = true
-          epoch = @mutation_epoch.get(:acquire)
+          epoch = current_mutation_epoch(path)
         end
         nil
       end
@@ -863,7 +927,7 @@ module ObjectStore
       block_idx : Int64,
       immutable : Bool,
       f : InFlightBlock,
-      epoch : UInt64,
+      epoch : EpochSnapshot,
     ) : Bytes
       begin
         if immutable && disk_enabled?
@@ -885,7 +949,8 @@ module ObjectStore
             store_mem(path, block_idx, copy_bytes(data), expires_at, expected_epoch: epoch)
           end
           if immutable && disk_enabled?
-            write_disk(block_disk_key(path, block_idx), path, block_idx, data, expected_epoch: epoch)
+            phash = path_hash_for(path)
+            write_disk(block_disk_key(phash, block_idx), phash, path, block_idx, data, expected_epoch: epoch)
           end
         end
 
@@ -899,7 +964,7 @@ module ObjectStore
       end
     end
 
-    private def cache_whole_object(path : String, data : Bytes, immutable : Bool, expected_epoch : UInt64? = nil) : Nil
+    private def cache_whole_object(path : String, data : Bytes, immutable : Bool, expected_epoch : EpochSnapshot? = nil) : Nil
       store_head(path, data.size.to_i64, expected_epoch: expected_epoch)
       return if data.size.to_i64 > @max_object_cache_bytes
 
@@ -908,7 +973,8 @@ module ObjectStore
         store_mem(path, WHOLE_OBJECT_BLOCK_IDX, copy_bytes(data), expires_at, expected_epoch: expected_epoch)
       end
       if immutable && disk_enabled?
-        write_disk(object_disk_key(path), path, WHOLE_OBJECT_BLOCK_IDX, data, expected_epoch: expected_epoch)
+        phash = path_hash_for(path)
+        write_disk(object_disk_key(phash), phash, path, WHOLE_OBJECT_BLOCK_IDX, data, expected_epoch: expected_epoch)
       end
     end
 
@@ -925,13 +991,13 @@ module ObjectStore
       end
     end
 
-    private def store_head(path : String, size : Int64, expected_epoch : UInt64? = nil) : Nil
+    private def store_head(path : String, size : Int64, expected_epoch : EpochSnapshot? = nil) : Nil
       return if @max_head_entries <= 0
       should_cache, expires_at = expires_at_for(!mutable_path?(path))
       return unless should_cache
 
       @mutex.synchronize do
-        return if expected_epoch && @mutation_epoch.get(:acquire) != expected_epoch
+        return if expected_epoch && !epoch_matches?(path, expected_epoch)
         @head_cache.delete(path)
         while @head_cache.size >= @max_head_entries
           @head_cache.shift
@@ -954,13 +1020,13 @@ module ObjectStore
       end
     end
 
-    private def store_meta(path : String, meta : ObjectMeta, expected_epoch : UInt64? = nil) : Nil
+    private def store_meta(path : String, meta : ObjectMeta, expected_epoch : EpochSnapshot? = nil) : Nil
       return if @max_head_entries <= 0
       should_cache, expires_at = expires_at_for(!mutable_path?(path))
       return unless should_cache
 
       @mutex.synchronize do
-        return if expected_epoch && @mutation_epoch.get(:acquire) != expected_epoch
+        return if expected_epoch && !epoch_matches?(path, expected_epoch)
         @meta_cache.delete(path)
         while @meta_cache.size >= @max_head_entries
           @meta_cache.shift
@@ -1069,7 +1135,7 @@ module ObjectStore
       node.next = nil
     end
 
-    private def store_mem(path : String, block_idx : Int64, data : Bytes, expires_at : Time::Instant?, expected_epoch : UInt64? = nil) : Nil
+    private def store_mem(path : String, block_idx : Int64, data : Bytes, expires_at : Time::Instant?, expected_epoch : EpochSnapshot? = nil) : Nil
       size = data.size.to_i64
       return if @max_memory_bytes <= 0_i64 || size > @max_memory_bytes
 
@@ -1078,10 +1144,10 @@ module ObjectStore
       end
     end
 
-    private def store_mem_locked(path : String, block_idx : Int64, data : Bytes, expires_at : Time::Instant?, expected_epoch : UInt64? = nil) : Nil
+    private def store_mem_locked(path : String, block_idx : Int64, data : Bytes, expires_at : Time::Instant?, expected_epoch : EpochSnapshot? = nil) : Nil
       size = data.size.to_i64
       return if @max_memory_bytes <= 0_i64 || size > @max_memory_bytes
-      return if expected_epoch && @mutation_epoch.get(:acquire) != expected_epoch
+      return if expected_epoch && !epoch_matches?(path, expected_epoch)
 
       pmap = mem_map_for_path_locked(path)
       if pmap
@@ -1247,7 +1313,23 @@ module ObjectStore
         if node.fd_readers == 0
           fds_to_close << node.fd
           node.fd = -1
+          node.fd_closing = false
         end
+      else
+        node.fd_closing = false
+      end
+    end
+
+    private def stage_unlink_locked(disk_path : String, to_unlink : Array(String)) : Nil
+      @unlink_seq &+= 1_u64
+      del_path = "#{disk_path}.del.#{Process.pid}.#{@unlink_seq}"
+      begin
+        File.rename(disk_path, del_path)
+        to_unlink << del_path
+      rescue File::NotFoundError
+        # Already deleted or never existed
+      rescue
+        to_unlink << disk_path
       end
     end
 
@@ -1256,10 +1338,12 @@ module ObjectStore
       to_unlink : Array(String),
       fds_to_close : Array(Int32),
       remove_from_path_map : Bool = true,
+      remove_from_unmapped : Bool = true,
+      unlink_file : Bool = true,
     ) : Nil
       unlink_disk_node_locked(node)
       @disk_used_bytes -= node.size
-      to_unlink << node.disk_path
+      stage_unlink_locked(node.disk_path, to_unlink) if unlink_file
       close_disk_node_fd_locked(node, fds_to_close)
       if (p = node.path) && (bidx = node.block_idx)
         if remove_from_path_map
@@ -1276,42 +1360,59 @@ module ObjectStore
         end
       elsif node.path.nil?
         @unmapped_disk_entries -= 1 if @unmapped_disk_entries > 0
+        if remove_from_unmapped
+          if hmap = @unmapped_by_path_hash[node.path_hash]?
+            hmap.delete(node.disk_key)
+            @unmapped_by_path_hash.delete(node.path_hash) if hmap.empty?
+          end
+        end
       end
     end
 
-    private def object_disk_key(path : String) : String
-      Digest::SHA256.hexdigest("obj\0#{path}")
+    private def path_hash_for(path : String) : String
+      Digest::SHA256.hexdigest(path)
     end
 
-    private def block_disk_key(path : String, block_idx : Int64) : String
-      Digest::SHA256.hexdigest("blk\0#{@block_size}\0#{block_idx}\0#{path}")
+    private def object_disk_key(path_hash : String) : String
+      "#{path_hash}/obj.bin"
+    end
+
+    private def block_disk_key(path_hash : String, block_idx : Int64) : String
+      "#{path_hash}/blk_#{@block_size}_#{block_idx}.bin"
     end
 
     private def disk_path_for(disk_key : String) : String
       dir = @disk_cache_dir.not_nil!
-      File.join(dir, disk_key[0, 2], "#{disk_key}.bin")
+      File.join(dir, disk_key[0, 2], disk_key)
     end
 
     private def init_disk_cache(dir : String) : Nil
       Dir.mkdir_p(dir)
-      discovered = [] of {Time, String, String, Int64}
+      discovered = [] of {Time, String, String, String, Int64}
 
-      Dir.each_child(dir) do |entry|
-        sub = File.join(dir, entry)
-        if File.directory?(sub)
-          Dir.each_child(sub) do |fname|
-            full = File.join(sub, fname)
-            if fname.includes?(".tmp.")
-              File.delete?(full)
-            elsif fname.ends_with?(".bin")
-              if info = File.info?(full)
-                dkey = fname.rchop(".bin")
-                discovered << {info.modification_time, dkey, full, info.size.to_i64}
+      Dir.each_child(dir) do |shard|
+        shard_dir = File.join(dir, shard)
+        if File.directory?(shard_dir)
+          Dir.each_child(shard_dir) do |entry|
+            entry_path = File.join(shard_dir, entry)
+            if File.directory?(entry_path)
+              Dir.each_child(entry_path) do |fname|
+                full = File.join(entry_path, fname)
+                if fname.includes?(".tmp.") || fname.includes?(".del.")
+                  File.delete?(full)
+                elsif fname.ends_with?(".bin")
+                  if info = File.info?(full)
+                    dkey = "#{entry}/#{fname}"
+                    discovered << {info.modification_time, dkey, entry, full, info.size.to_i64}
+                  end
+                end
               end
+            elsif entry.includes?(".tmp.") || entry.includes?(".del.")
+              File.delete?(entry_path)
             end
           end
-        elsif entry.includes?(".tmp.")
-          File.delete?(sub)
+        elsif shard.includes?(".tmp.") || shard.includes?(".del.")
+          File.delete?(shard_dir)
         end
       end
 
@@ -1321,9 +1422,11 @@ module ObjectStore
       fds_to_close = [] of Int32
 
       @mutex.synchronize do
-        discovered.each do |_, dkey, full, sz|
-          node = DiskNode.new(dkey, nil, nil, full, sz)
+        discovered.each do |_, dkey, phash, full, sz|
+          node = DiskNode.new(dkey, phash, nil, nil, full, sz)
           @disk_entries[dkey] = node
+          hmap = @unmapped_by_path_hash[phash] ||= Hash(String, DiskNode).new
+          hmap[dkey] = node
           append_disk_node_locked(node)
           @disk_used_bytes += sz
           @unmapped_disk_entries += 1
@@ -1366,7 +1469,7 @@ module ObjectStore
       pinned_fd : Int32,
       dpath : String,
       expected_size : Int64,
-      epoch : UInt64,
+      epoch : EpochSnapshot,
       store_in_ram_up_to : Int64 = @max_memory_bytes,
     ) : Bytes?
       buf = alloc_bytes_uninit(expected_size.to_i32)
@@ -1391,12 +1494,13 @@ module ObjectStore
             if node.fd_closing && node.fd_readers == 0 && node.fd >= 0
               fds_to_close << node.fd
               node.fd = -1
+              node.fd_closing = false
             end
           end
           if @disk_entries[node.disk_key]?.same?(node)
             @disk_entries.delete(node.disk_key)
             dummy_unlink = [] of String
-            remove_disk_node_locked(node, dummy_unlink, fds_to_close, remove_from_path_map: true)
+            remove_disk_node_locked(node, dummy_unlink, fds_to_close, remove_from_path_map: true, unlink_file: false)
           end
         end
         fds_to_close.each { |fd| LibC.close(fd) }
@@ -1409,9 +1513,10 @@ module ObjectStore
           if node.fd_closing && node.fd_readers == 0 && node.fd >= 0
             fds_to_close << node.fd
             node.fd = -1
+            node.fd_closing = false
           end
         elsif opened_fd >= 0
-          if @disk_entries[node.disk_key]?.same?(node) && @mutation_epoch.get(:acquire) == epoch
+          if @disk_entries[node.disk_key]?.same?(node) && epoch_matches?(path, epoch)
             unless attach_fd_locked(node, opened_fd, fds_to_close)
               fds_to_close << opened_fd
             end
@@ -1439,7 +1544,7 @@ module ObjectStore
       path : String,
       block_idx : Int64,
       store_in_ram_up_to : Int64,
-      expected_epoch : UInt64,
+      expected_epoch : EpochSnapshot,
     ) : Bytes?
       node : DiskNode? = nil
       pinned_fd = -1
@@ -1470,7 +1575,8 @@ module ObjectStore
       return nil unless has_unmapped
 
       # Warm-start path: compute deterministic SHA-256 key outside mutex and map it once.
-      dkey = block_idx == WHOLE_OBJECT_BLOCK_IDX ? object_disk_key(path) : block_disk_key(path, block_idx)
+      phash = path_hash_for(path)
+      dkey = block_idx == WHOLE_OBJECT_BLOCK_IDX ? object_disk_key(phash) : block_disk_key(phash, block_idx)
       @mutex.synchronize do
         if found = @disk_entries[dkey]?
           if found.path.nil?
@@ -1481,6 +1587,10 @@ module ObjectStore
             @last_disk_path = path
             @last_disk_map = dmap
             @unmapped_disk_entries -= 1 if @unmapped_disk_entries > 0
+            if hmap = @unmapped_by_path_hash[found.path_hash]?
+              hmap.delete(dkey)
+              @unmapped_by_path_hash.delete(found.path_hash) if hmap.empty?
+            end
           end
           node = found
           dpath = found.disk_path
@@ -1501,15 +1611,16 @@ module ObjectStore
 
     private def write_disk(
       disk_key : String,
+      path_hash : String,
       path : String,
       block_idx : Int64,
       data : Bytes,
-      expected_epoch : UInt64? = nil,
+      expected_epoch : EpochSnapshot? = nil,
     ) : Nil
       size = data.size.to_i64
       return if size > @max_disk_bytes || !disk_enabled?
 
-      epoch = expected_epoch || @mutation_epoch.get(:acquire)
+      epoch = expected_epoch || current_mutation_epoch(path)
 
       dpath = disk_path_for(disk_key)
       parent = File.dirname(dpath)
@@ -1535,7 +1646,7 @@ module ObjectStore
       fds_to_close = [] of Int32
       stale = false
       @mutex.synchronize do
-        if @mutation_epoch.get(:acquire) != epoch
+        if !epoch_matches?(path, epoch)
           stale = true
         else
           begin
@@ -1547,7 +1658,7 @@ module ObjectStore
           unless stale
             if existing = @disk_entries.delete(disk_key)
               dummy_unlink = [] of String
-              remove_disk_node_locked(existing, dummy_unlink, fds_to_close, remove_from_path_map: true)
+              remove_disk_node_locked(existing, dummy_unlink, fds_to_close, remove_from_path_map: true, unlink_file: false)
             end
 
             while @disk_used_bytes + size > @max_disk_bytes && (head = @disk_head)
@@ -1556,7 +1667,7 @@ module ObjectStore
               @evictions.add(1_i64)
             end
 
-            node = DiskNode.new(disk_key, path, block_idx, dpath, size)
+            node = DiskNode.new(disk_key, path_hash, path, block_idx, dpath, size)
             @disk_entries[disk_key] = node
             dmap = @disk_by_path[path] ||= Hash(Int64, DiskNode).new
             dmap[block_idx] = node

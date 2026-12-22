@@ -30,7 +30,9 @@ module ObjectStore
     )
       raise ArgumentError.new("chunk_size must be positive, got #{@chunk_size}") if @chunk_size <= 0
       raise ArgumentError.new("max_cached_chunks must be non-negative, got #{@max_cached_chunks}") if @max_cached_chunks < 0
-      @size = size || @store.head_size(@path)
+      resolved_size = size || @store.head_size(@path)
+      raise ArgumentError.new("size must be non-negative, got #{resolved_size}") if resolved_size < 0_i64
+      @size = resolved_size
       @cache = Hash(Int64, Bytes).new
     end
 
@@ -69,9 +71,9 @@ module ObjectStore
     def skip(bytes_count : Int) : Nil
       check_open
       raise ArgumentError.new("Negative skip count: #{bytes_count}") if bytes_count < 0
-      target = @pos + bytes_count.to_i64
-      raise IO::EOFError.new if target > @size
-      @pos = target
+      return if bytes_count == 0
+      raise IO::EOFError.new if @pos >= @size || bytes_count > (@size - @pos)
+      @pos += bytes_count.to_i64
     end
 
     def skip_to_end : Nil

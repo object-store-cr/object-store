@@ -231,9 +231,13 @@ module ObjectStore
           avail = fetched.size.to_i64 - rel_start
           take = Math.min(Math.min(req_len, avail), Int32::MAX.to_i64).to_i32
           if take > 0
-            slice = Bytes.new(take)
-            fetched[rel_start.to_i32, take].copy_to(slice)
-            results[orig_idx] = slice
+            if j == i + 1 && rel_start == 0_i64 && take == fetched.size
+              results[orig_idx] = fetched
+            else
+              slice = Bytes.new(take)
+              fetched[rel_start.to_i32, take].copy_to(slice)
+              results[orig_idx] = slice
+            end
           end
         end
         k += 1

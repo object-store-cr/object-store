@@ -20,6 +20,10 @@ module ObjectStore
     DEFAULT_IO_QUEUE_CAPACITY =       64
     DEFAULT_MAX_MMAP_ENTRIES  =      128
     DEFAULT_MIN_MMAP_SIZE     = 4096_i64
+    CAS_LOCK_STRIPES          =       64
+    {% if flag?(:unix) %}
+      private O_CLOEXEC_FLAG = {{ LibC.has_constant?(:O_CLOEXEC) ? LibC::O_CLOEXEC : 0 }}
+    {% end %}
 
     # Shared atomic counters for the `LocalObjectStore` mmap cache.
     class MmapStats
@@ -246,49 +250,64 @@ module ObjectStore
       include MultipartUpload
 
       getter path : String
-      getter? closed : Bool = false
 
       @store : LocalObjectStore
       @full_path : String
       @tmp_path : String
       @file : File
       @mutex = Sync::Mutex.new
+      @closed = Atomic(Bool).new(false)
 
       def initialize(@store : LocalObjectStore, @path : String, @full_path : String, @tmp_path : String, @file : File)
       end
 
+      def closed? : Bool
+        @closed.get
+      end
+
       def put_part(data : Bytes) : Nil
         @mutex.synchronize do
-          raise IO::Error.new("LocalMultipartUpload for #{@path.inspect} is already closed") if @closed
-          @file.write(data) unless data.empty?
+          raise IO::Error.new("LocalMultipartUpload for #{@path.inspect} is already closed") if @closed.get
+          return if data.empty?
+          @store.run_io { @file.write(data) }
         end
       end
 
       def complete : Nil
         @mutex.synchronize do
-          raise IO::Error.new("LocalMultipartUpload for #{@path.inspect} is already closed") if @closed
-          @closed = true
-          begin
-            @file.flush
-            @file.fsync if @store.durable?
-            @file.close
-            File.rename(@tmp_path, @full_path)
-            @store.invalidate_mmap_full(@full_path)
-            @store.fsync_parent_dir(@full_path)
-          rescue ex
-            @file.close unless @file.closed?
-            File.delete?(@tmp_path)
-            raise ex
+          raise IO::Error.new("LocalMultipartUpload for #{@path.inspect} is already closed") if @closed.get
+          @closed.set(true)
+          @store.run_io do
+            begin
+              @file.flush
+              @file.fsync if @store.durable?
+              @file.close
+              File.rename(@tmp_path, @full_path)
+              @store.invalidate_mmap_full(@full_path)
+              @store.fsync_parent_dir(@full_path)
+            rescue ex
+              @file.close unless @file.closed?
+              File.delete?(@tmp_path)
+              raise ex
+            end
           end
         end
       end
 
       def abort : Nil
         @mutex.synchronize do
-          return if @closed
-          @closed = true
-          @file.close unless @file.closed?
-          File.delete?(@tmp_path)
+          return if @closed.get
+          @closed.set(true)
+          cleanup = -> do
+            @file.close unless @file.closed?
+            File.delete?(@tmp_path)
+            nil
+          end
+          if @store.closed?
+            cleanup.call
+          else
+            @store.run_io { cleanup.call }
+          end
         end
       end
     end
@@ -302,7 +321,7 @@ module ObjectStore
 
     @canonical_root : String
     @canonical_root_prefix : String
-    @cas_mutex = Sync::Mutex.new
+    @cas_mutexes = StaticArray(Sync::Mutex, 64).new { Sync::Mutex.new }
     @mmap_lock = Sync::RWLock.new
     @mmap_cache = {} of String => MmapEntry
     @mmap_access_seq = Atomic(UInt64).new(0_u64)
@@ -644,20 +663,34 @@ module ObjectStore
         end
       when .update?
         expected = mode.e_tag.not_nil!
-        @cas_mutex.synchronize do
-          run_io do
-            meta = begin
+        run_io do
+          ensure_parent_dir(full)
+          tmp = "#{full}.tmp.#{Random::Secure.hex(6)}"
+          begin
+            File.open(tmp, "wb") do |f|
+              f.write(data) unless data.empty?
+              f.flush
+              f.fsync if @durable
+            end
+            cas_mutex_for(full).synchronize do
+              meta = begin
+                stat_meta_unlocked(path, full)
+              rescue NotFoundError
+                raise PreconditionFailedError.new("Object not found for conditional update in LocalObjectStore: #{path.inspect}")
+              end
+              unless ObjectStore.etag_matches?(meta.e_tag, expected)
+                raise PreconditionFailedError.new(
+                  "ETag mismatch in LocalObjectStore for #{path.inspect}: expected #{expected.inspect}, got #{meta.e_tag.inspect}"
+                )
+              end
+              File.rename(tmp, full)
+              invalidate_mmap_full(full)
+              fsync_parent_dir(full)
               stat_meta_unlocked(path, full)
-            rescue NotFoundError
-              raise PreconditionFailedError.new("Object not found for conditional update in LocalObjectStore: #{path.inspect}")
             end
-            unless ObjectStore.etag_matches?(meta.e_tag, expected)
-              raise PreconditionFailedError.new(
-                "ETag mismatch in LocalObjectStore for #{path.inspect}: expected #{expected.inspect}, got #{meta.e_tag.inspect}"
-              )
-            end
-            put_atomic_unlocked(full, data)
-            stat_meta_unlocked(path, full)
+          rescue ex
+            File.delete?(tmp)
+            raise ex
           end
         end
       else
@@ -705,12 +738,16 @@ module ObjectStore
       from_full = resolve(from)
       to_full = resolve(to)
       run_io do
-        unless File.exists?(from_full)
+        unless File.exists?(from_full) && !File.directory?(from_full)
           raise NotFoundError.new("Object not found in LocalObjectStore: #{from.inspect}")
         end
         unless from_full == to_full
           ensure_parent_dir(to_full)
-          File.rename(from_full, to_full)
+          begin
+            File.rename(from_full, to_full)
+          rescue File::NotFoundError
+            raise NotFoundError.new("Object not found in LocalObjectStore: #{from.inspect}")
+          end
           invalidate_mmap_full(from_full)
           invalidate_mmap_full(to_full)
           fsync_parent_dir(to_full)
@@ -766,24 +803,82 @@ module ObjectStore
     end
 
     def list_with_delimiter(prefix : String = "") : ListResult
-      keys = list(prefix)
-      objects = [] of ObjectMeta
-      prefixes = Set(String).new
+      resolved = resolve(prefix)
+      run_io do
+        objects = [] of ObjectMeta
+        common_prefixes = [] of String
 
-      keys.each do |key|
-        suffix = key[prefix.size..]
-        if slash_idx = suffix.index('/')
-          prefixes << key[0, prefix.size + slash_idx + 1]
+        dir_fs = ""
+        dir_rel = ""
+        rel_prefix = ""
+
+        if @canonical_root.empty?
+          rel_prefix = prefix
+          if prefix.empty?
+            dir_fs = "."
+            dir_rel = ""
+          elsif prefix.ends_with?('/')
+            dir_fs = prefix.rstrip('/')
+            dir_rel = dir_fs
+          else
+            dir_fs = File.dirname(prefix)
+            dir_rel = dir_fs == "." ? "" : dir_fs
+          end
         else
-          begin
-            objects << head(key)
-          rescue NotFoundError
+          rel_prefix = if prefix.empty? || resolved == @canonical_root
+                         ""
+                       else
+                         rel = resolved[@canonical_root_prefix.size..].rstrip('/')
+                         prefix.ends_with?('/') && !rel.empty? ? "#{rel}/" : rel
+                       end
+
+          if rel_prefix.empty?
+            dir_fs = @canonical_root
+            dir_rel = ""
+          elsif rel_prefix.ends_with?('/')
+            dir_fs = resolved
+            dir_rel = rel_prefix.rstrip('/')
+          else
+            dir_fs = File.dirname(resolved)
+            dir_rel = if dir_fs == @canonical_root
+                        ""
+                      elsif dir_fs.starts_with?(@canonical_root_prefix)
+                        dir_fs[@canonical_root_prefix.size..]
+                      else
+                        ""
+                      end
           end
         end
-      end
 
-      objects.sort_by!(&.path)
-      ListResult.new(objects: objects, common_prefixes: prefixes.to_a.sort!)
+        if Dir.exists?(dir_fs)
+          begin
+            Dir.each_child(dir_fs) do |child|
+              next if child.includes?(".tmp.")
+              child_fs = File.join(dir_fs, child)
+              child_rel = dir_rel.empty? ? child : "#{dir_rel}/#{child}"
+              if File.directory?(child_fs)
+                prefix_entry = "#{child_rel}/"
+                if rel_prefix.empty? || prefix_entry.starts_with?(rel_prefix)
+                  common_prefixes << prefix_entry
+                end
+              else
+                if rel_prefix.empty? || child_rel.starts_with?(rel_prefix)
+                  begin
+                    objects << stat_meta_unlocked(child_rel, child_fs)
+                  rescue NotFoundError
+                  end
+                end
+              end
+            end
+          rescue File::NotFoundError
+            # Directory removed concurrently during listing
+          end
+        end
+
+        objects.sort_by!(&.path)
+        common_prefixes.sort!
+        ListResult.new(objects: objects, common_prefixes: common_prefixes)
+      end
     end
 
     def exists?(path : String) : Bool
@@ -805,11 +900,15 @@ module ObjectStore
       fsync_dir(File.dirname(full_path))
     end
 
+    private def cas_mutex_for(full : String) : Sync::Mutex
+      @cas_mutexes[(full.hash & (CAS_LOCK_STRIPES - 1).to_u64).to_i32]
+    end
+
     private def fsync_dir(dir_path : String) : Nil
       return unless @durable
       {% if flag?(:unix) %}
         dir = dir_path.empty? ? "." : dir_path
-        fd = LibC.open(dir, LibC::O_RDONLY)
+        fd = LibC.open(dir, LibC::O_RDONLY | O_CLOEXEC_FLAG)
         return if fd < 0
         begin
           LibC.fsync(fd)
@@ -959,18 +1058,22 @@ module ObjectStore
       end
     end
 
-    private def run_io(&block : -> T) : T forall T
+    protected def run_io(&block : -> T) : T forall T
       {% if flag?(:execution_context) %}
         if jobs = @io_jobs
           raise IO::Error.new("LocalObjectStore is closed") if @closed.get
           ch = Channel(T | Exception).new(1)
-          jobs.send(-> do
-            begin
-              ch.send(block.call)
-            rescue ex
-              ch.send(ex)
-            end
-          end)
+          begin
+            jobs.send(-> do
+              begin
+                ch.send(block.call)
+              rescue ex
+                ch.send(ex)
+              end
+            end)
+          rescue Channel::ClosedError
+            raise IO::Error.new("LocalObjectStore is closed")
+          end
           res = ch.receive
           raise res if res.is_a?(Exception)
           return res
@@ -996,7 +1099,36 @@ module ObjectStore
         end
       end
       begin
-        File.read(full).to_slice
+        File.open(full, "rb") do |f|
+          if f.info.directory?
+            raise NotFoundError.new("Object not found in LocalObjectStore (is a directory): #{logical_path.inspect}")
+          end
+          sz = f.size.to_i64
+          if sz > 0_i64 && sz <= Int32::MAX.to_i64
+            buf = Bytes.new(sz.to_i32)
+            total = 0
+            while total < buf.size
+              n = f.read(buf[total..])
+              break if n == 0
+              total += n
+            end
+            if total == buf.size
+              extra = f.getb_to_end
+              if extra.empty?
+                buf
+              else
+                combined = Bytes.new(buf.size + extra.size)
+                buf.copy_to(combined)
+                extra.copy_to(combined + buf.size)
+                combined
+              end
+            else
+              buf[0, total]
+            end
+          else
+            f.getb_to_end
+          end
+        end
       rescue File::NotFoundError
         raise NotFoundError.new("Object not found in LocalObjectStore: #{logical_path.inspect}")
       end
@@ -1025,6 +1157,9 @@ module ObjectStore
     private def get_range_file_unlocked(logical_path : String, full : String, offset : Int64, length : Int64) : Bytes
       begin
         File.open(full, "rb") do |f|
+          if f.info.directory?
+            raise NotFoundError.new("Object not found in LocalObjectStore (is a directory): #{logical_path.inspect}")
+          end
           return Bytes.empty if length <= 0_i64
           total = f.size.to_i64
           start = offset < 0_i64 ? 0_i64 : offset
@@ -1138,7 +1273,7 @@ module ObjectStore
         end
 
         # Cache miss: open + fstat + mmap outside @mmap_lock to avoid blocking other fibers.
-        fd = LibC.open(full, LibC::O_RDONLY)
+        fd = LibC.open(full, LibC::O_RDONLY | O_CLOEXEC_FLAG)
         if fd < 0
           errno = Errno.value
           if errno == Errno::ENOENT || errno == Errno::ENOTDIR
@@ -1231,25 +1366,29 @@ module ObjectStore
     end
 
     private def put_if_absent_excl(full : String, data : Bytes) : Bool
-      fd = LibC.open(full, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o644)
-      if fd < 0
-        errno = Errno.value
-        return false if errno == Errno::EEXIST
-        raise File::Error.from_os_error("Error opening file exclusively", errno, file: full)
-      end
-      io = IO::FileDescriptor.new(fd)
-      begin
-        io.write(data) unless data.empty?
-        io.flush
-        io.fsync if @durable
-        true
-      rescue ex
-        io.close rescue nil
-        File.delete?(full)
-        raise ex
-      ensure
-        io.close unless io.closed?
-      end
+      {% if flag?(:unix) %}
+        fd = LibC.open(full, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL | O_CLOEXEC_FLAG, 0o644)
+        if fd < 0
+          errno = Errno.value
+          return false if errno == Errno::EEXIST
+          raise File::Error.from_os_error("Error opening file exclusively", errno, file: full)
+        end
+        io = IO::FileDescriptor.new(fd)
+        begin
+          io.write(data) unless data.empty?
+          io.flush
+          io.fsync if @durable
+          true
+        rescue ex
+          io.close rescue nil
+          File.delete?(full)
+          raise ex
+        ensure
+          io.close unless io.closed?
+        end
+      {% else %}
+        raise NotImplementedError.new("O_EXCL fallback is only supported on Unix platforms")
+      {% end %}
     end
   end
 

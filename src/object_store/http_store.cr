@@ -28,7 +28,7 @@ module ObjectStore
     DEFAULT_MAX_POOL_SIZE   = 16
 
     RETRIABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
-    REDIRECT_STATUS_CODES  = {301, 302, 307, 308}
+    REDIRECT_STATUS_CODES  = {301, 302, 303, 307, 308}
 
     private struct OriginKey
       getter scheme : String
@@ -98,7 +98,7 @@ module ObjectStore
 
     def get(path : String) : Bytes
       url = build_url(path)
-      status, _headers, body = execute_request("GET", url, build_headers)
+      status, _headers, body = execute_request("GET", url, @default_headers)
       if status == 404
         raise NotFoundError.new("HttpObjectStore GET #{url} failed (404): #{String.new(body)}")
       end
@@ -110,7 +110,7 @@ module ObjectStore
 
     def get_if_exists(path : String) : Bytes?
       url = build_url(path)
-      status, _headers, body = execute_request("GET", url, build_headers)
+      status, _headers, body = execute_request("GET", url, @default_headers)
       return nil if status == 404
       return body if (200..299).includes?(status)
       raise Error.new("HttpObjectStore GET #{url} failed (#{status}): #{String.new(body)}")
@@ -175,15 +175,15 @@ module ObjectStore
 
     def head(path : String) : ObjectMeta
       url = build_url(path)
-      status, headers, _body = execute_request("HEAD", url, build_headers)
+      status, headers, _body = execute_request("HEAD", url, @default_headers)
       if status == 404
         raise NotFoundError.new("HttpObjectStore HEAD #{url} failed (404)")
       end
       unless (200..299).includes?(status)
         raise Error.new("HttpObjectStore HEAD #{url} failed (#{status})")
       end
-      size = if cl = headers["Content-Length"]?
-               cl.to_i64
+      size = if (cl = headers["Content-Length"]?) && (parsed = cl.strip.to_i64?) && parsed >= 0_i64
+               parsed
              else
                get(path).size.to_i64
              end
@@ -260,21 +260,26 @@ module ObjectStore
 
     def exists?(path : String) : Bool
       url = build_url(path)
-      status, _headers, _body = execute_request("HEAD", url, build_headers)
-      (200..299).includes?(status)
+      status, _headers, _body = execute_request("HEAD", url, @default_headers)
+      return true if (200..299).includes?(status)
+      return false if status == 404
+      raise Error.new("HttpObjectStore HEAD #{url} failed (#{status})")
     end
 
     def delete(path : String) : Nil
       url = build_url(path)
-      status, _headers, body = execute_request("DELETE", url, build_headers)
+      status, _headers, body = execute_request("DELETE", url, @default_headers)
       return if (200..299).includes?(status) || status == 404
       raise Error.new("HttpObjectStore DELETE #{url} failed (#{status}): #{String.new(body)}")
     end
 
     def list(prefix : String = "") : Array(String)
       url = prefix.empty? ? build_url("") : "#{build_url("")}?prefix=#{URI.encode_www_form(prefix)}"
-      status, headers, raw_body = execute_request("GET", url, build_headers)
-      return [] of String unless (200..299).includes?(status)
+      status, headers, raw_body = execute_request("GET", url, @default_headers)
+      return [] of String if status == 404
+      unless (200..299).includes?(status)
+        raise Error.new("HttpObjectStore GET #{url} failed (#{status}): #{String.new(raw_body)}")
+      end
 
       body_str = String.new(raw_body)
       content_type = headers["Content-Type"]? || ""
@@ -300,8 +305,8 @@ module ObjectStore
       else
         keys.select(&.starts_with?(prefix)).sort!
       end
-    rescue JSON::ParseException | IO::Error
-      [] of String
+    rescue ex : JSON::ParseException
+      raise Error.new("HttpObjectStore GET #{url} returned invalid JSON: #{ex.message}", cause: ex)
     end
 
     # Executes an HTTP request with keep-alive connection pooling, automatic
@@ -340,27 +345,40 @@ module ObjectStore
       headers : HTTP::Headers,
       body : Bytes?,
     ) : {Int32, HTTP::Headers, Bytes}
+      current_method = method
       current_url = url
       current_headers = headers
+      current_body = body
       redirects = 0
 
       loop do
         uri = URI.parse(current_url)
-        status, resp_headers, resp_body = perform_single_request(method, uri, current_headers, body)
+        status, resp_headers, resp_body = perform_single_request(current_method, uri, current_headers, current_body)
 
         if REDIRECT_STATUS_CODES.includes?(status)
           location = resp_headers["Location"]?
           unless location && !location.empty?
-            raise Error.new("HttpObjectStore #{method} #{current_url} returned redirect #{status} without Location header")
+            raise Error.new("HttpObjectStore #{current_method} #{current_url} returned redirect #{status} without Location header")
           end
           if redirects >= @max_redirects
             raise Error.new("HttpObjectStore #{method} #{url} exceeded max redirects (#{@max_redirects})")
           end
 
           next_uri = uri.resolve(location)
-          if next_uri.scheme != uri.scheme || next_uri.host != uri.host || effective_port(next_uri) != effective_port(uri)
+          same_origin = (next_uri.scheme || "http").downcase == (uri.scheme || "http").downcase &&
+                        (next_uri.host || "").downcase == (uri.host || "").downcase &&
+                        effective_port(next_uri) == effective_port(uri)
+          unless same_origin
             current_headers = current_headers.dup
             current_headers.delete("Authorization")
+            current_headers.delete("Cookie")
+            current_headers.delete("Proxy-Authorization")
+          end
+          if status == 303 && current_method != "GET" && current_method != "HEAD"
+            current_method = "GET"
+            current_body = nil
+            current_headers = current_headers.dup
+            current_headers.delete("Content-Length")
           end
           current_url = next_uri.to_s
           redirects += 1
@@ -470,6 +488,7 @@ module ObjectStore
         return
       end
       stored = @pool_mutex.synchronize do
+        next false if @closed.get
         arr = @pool[key] ||= [] of HTTP::Client
         if arr.size < @max_pool_size
           arr << client
@@ -492,7 +511,7 @@ module ObjectStore
 
     private def origin_key(uri : URI) : OriginKey
       scheme = (uri.scheme || "http").downcase
-      host = uri.host || raise ArgumentError.new("Missing host in URL: #{uri}")
+      host = (uri.host || raise ArgumentError.new("Missing host in URL: #{uri}")).downcase
       port = effective_port(uri)
       OriginKey.new(scheme, host, port)
     end
@@ -506,30 +525,20 @@ module ObjectStore
     end
 
     private def compute_backoff(attempt : Int32, retry_after : String?) : Time::Span
-      if ra = retry_after
-        if secs = ra.strip.to_i64?
-          if secs >= 0
-            ms = Math.min(secs * 1000_i64, @max_backoff_ms)
-            return ms.milliseconds
-          end
-        end
-      end
-
-      shift = Math.min(attempt, 20)
-      exp_ms = @base_backoff_ms.to_i64 * (1_i64 << shift)
-      capped = Math.min(exp_ms, @max_backoff_ms)
-      return Time::Span::ZERO if capped <= 0_i64
-
-      half = capped // 2
-      jitter = half > 0 ? Random.rand(half + 1) : 0_i64
-      (half + jitter).milliseconds
+      return Time::Span::ZERO if @max_backoff_ms <= 0_i64
+      parsed_ra = HttpTransport.parse_retry_after(retry_after, @max_backoff_ms)
+      return parsed_ra if parsed_ra
+      return Time::Span::ZERO if @base_backoff_ms <= 0
+      HttpTransport.compute_backoff(attempt, @base_backoff_ms.to_i64, @max_backoff_ms)
     end
 
     private def build_url(path : String) : String
       return path if path.starts_with?("http://") || path.starts_with?("https://")
       base = @base_url.rstrip('/')
       clean = path.lstrip('/')
-      clean.empty? ? "#{base}/" : "#{base}/#{clean}"
+      return "#{base}/" if clean.empty?
+      encoded = clean.split('/').map { |seg| URI.encode_path_segment(seg) }.join('/')
+      "#{base}/#{encoded}"
     end
 
     private def build_headers : HTTP::Headers

@@ -5,7 +5,7 @@ private class CacheCountingStore
   include ObjectStore
 
   getter inner : ObjectStore::MemoryObjectStore
-  @mutex = Mutex.new
+  @mutex = Sync::Mutex.new
   @get_calls = 0
   @get_if_exists_calls = 0
   @get_range_calls = 0
@@ -595,6 +595,74 @@ describe ObjectStore::CachingObjectStore do
       err = err_ch.receive
       err.should_not be_nil
       err.should be_a(ObjectStore::NotFoundError)
+    end
+  end
+
+  it "invalidates warm-start disk cache blocks before they are mapped and preserves FD caching after close" do
+    disk_dir = File.tempname("querious_warm_inval")
+    begin
+      backing = CacheCountingStore.new
+      v1 = Bytes.new(3072) { |i| (0x10 + (i // 1024)).to_u8 }
+      v2 = Bytes.new(3072) { |i| (0x90 + (i // 1024)).to_u8 }
+      backing.put("seg/warm.parquet", v1)
+
+      cache1 = ObjectStore::CachingObjectStore.new(
+        backing,
+        block_size: 1024,
+        max_memory_bytes: 64_i64 * 1024,
+        disk_cache_dir: disk_dir,
+        max_disk_bytes: 64_i64 * 1024,
+      )
+      cache1.get_range("seg/warm.parquet", 0_i64, 3072_i64).should eq(v1)
+      cache1.disk_used_bytes.should eq(3072_i64)
+      cache1.close
+
+      # Warm-start fresh instance (blocks on disk are unmapped in @disk_by_path)
+      cache2 = ObjectStore::CachingObjectStore.new(
+        backing,
+        block_size: 1024,
+        max_memory_bytes: 1024_i64,
+        disk_cache_dir: disk_dir,
+        max_disk_bytes: 64_i64 * 1024,
+      )
+      cache2.disk_used_bytes.should eq(3072_i64)
+
+      # Overwrite via put() before any block is mapped -> must invalidate ALL warm-start blocks!
+      cache2.put("seg/warm.parquet", v2)
+      cache2.disk_used_bytes.should eq(0_i64)
+
+      # Reading must return fresh v2, not stale warm-start v1
+      cache2.get_range("seg/warm.parquet", 0_i64, 3072_i64).should eq(v2)
+      cache2.disk_used_bytes.should eq(3072_i64)
+
+      # close() closes open FDs without permanently disabling FD caching
+      cache2.get_range("seg/warm.parquet", 0_i64, 1024_i64).should eq(v2[0, 1024])
+      cache2.open_fd_count.should be >= 1
+      cache2.close
+      cache2.open_fd_count.should eq(0)
+
+      # Force disk hit again after close() -> FD should be re-cached!
+      cache2.get_range("seg/warm.parquet", 1024_i64, 1024_i64).should eq(v2[1024, 1024])
+      cache2.get_range("seg/warm.parquet", 0_i64, 1024_i64).should eq(v2[0, 1024])
+      cache2.open_fd_count.should be >= 1
+      cache2.close
+    ensure
+      FileUtils.rm_rf(disk_dir)
+    end
+  end
+
+  it "verifies existence on get_range with length <= 0" do
+    backing = CacheCountingStore.new
+    backing.put("exists.bin", "hello".to_slice)
+    cache = ObjectStore::CachingObjectStore.new(backing)
+
+    cache.get_range("exists.bin", 0_i64, 0_i64).should eq(Bytes.empty)
+    cache.get_range("exists.bin", 0_i64, -5_i64).should eq(Bytes.empty)
+    expect_raises(ObjectStore::NotFoundError) do
+      cache.get_range("missing.bin", 0_i64, 0_i64)
+    end
+    expect_raises(ObjectStore::NotFoundError) do
+      cache.get_range("missing.bin", 0_i64, -1_i64)
     end
   end
 end

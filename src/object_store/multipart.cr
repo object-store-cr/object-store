@@ -15,18 +15,22 @@ module ObjectStore
     include MultipartUpload
 
     getter path : String
-    getter? closed : Bool = false
 
     @store : ObjectStore
     @parts = [] of Bytes
     @mutex = Sync::Mutex.new
+    @closed = Atomic(Bool).new(false)
 
     def initialize(@store : ObjectStore, @path : String)
     end
 
+    def closed? : Bool
+      @closed.get
+    end
+
     def put_part(data : Bytes) : Nil
       @mutex.synchronize do
-        raise IO::Error.new("MultipartUpload for #{@path.inspect} is already closed") if @closed
+        raise IO::Error.new("MultipartUpload for #{@path.inspect} is already closed") if @closed.get
         return if data.empty?
         copy = Bytes.new(data.size)
         data.copy_to(copy)
@@ -36,8 +40,8 @@ module ObjectStore
 
     def complete : Nil
       parts = @mutex.synchronize do
-        raise IO::Error.new("MultipartUpload for #{@path.inspect} is already closed") if @closed
-        @closed = true
+        raise IO::Error.new("MultipartUpload for #{@path.inspect} is already closed") if @closed.get
+        @closed.set(true)
         p = @parts
         @parts = [] of Bytes
         p
@@ -50,8 +54,8 @@ module ObjectStore
 
     def abort : Nil
       @mutex.synchronize do
-        return if @closed
-        @closed = true
+        return if @closed.get
+        @closed.set(true)
         @parts.clear
       end
     end
@@ -69,6 +73,7 @@ module ObjectStore
     @closed = false
 
     def initialize(@upload : MultipartUpload, @chunk_size : Int32 = DEFAULT_CHUNK_SIZE)
+      raise ArgumentError.new("chunk_size must be positive, got #{@chunk_size}") if @chunk_size <= 0
       @buf = IO::Memory.new(Math.min(@chunk_size, 4096))
     end
 

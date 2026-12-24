@@ -9,57 +9,100 @@ require "./store"
 require "./multipart"
 
 module ObjectStore
-  # Local filesystem `ObjectStore` with direct streaming `File.open`,
-  # crash-safe atomic durable `put` (file + parent-dir fsync), atomic `put_if_absent`,
-  # recursive prefix `list`, streaming `MultipartUpload`, and an optional
-  # non-blocking `Fiber::ExecutionContext::Isolated` I/O worker pool when
-  # compiled with `-Dexecution_context`.
+  # Local filesystem `ObjectStore` implementation (also aliased as
+  # `ObjectStore::Local`).
+  #
+  # Provides:
+  # - Direct streaming file I/O with path-traversal protection when rooted
+  # - Crash-safe atomic durable `#put` (write sibling temp file -> optional
+  #   `fsync` -> atomic `rename` -> parent-directory `fsync`)
+  # - Atomic `#put_if_absent` via hard-link publication (`File.link`, with
+  #   `O_CREAT | O_EXCL` fallback) and striped-lock ETag CAS in `#put_opts`
+  # - Recursive prefix `#list` and single-level `#list_with_delimiter`
+  # - Temp-file-backed streaming `#put_multipart` (`LocalMultipartUpload`)
+  # - Optional read-only `mmap` LRU cache (`use_mmap: true` on Unix) with
+  #   zero-copy `#with_mapped_slice`, `#with_mapped_range`, and `MmapReadIO`
+  # - Optional non-blocking `Fiber::ExecutionContext::Isolated` I/O worker pool
+  #   (`io_workers:`) when compiled with `-Dexecution_context`
+  #
+  # ```
+  # store = ObjectStore::LocalObjectStore.new(
+  #   root: "/tmp/my-object-store",
+  #   durable: true,
+  #   use_mmap: true,
+  #   io_workers: 4,
+  # )
+  #
+  # begin
+  #   store.put("data/sample.bin", Bytes.new(8192, 42_u8))
+  #   checksum = store.with_mapped_slice("data/sample.bin") do |slice|
+  #     slice.size
+  #   end
+  # ensure
+  #   store.close
+  # end
+  # ```
   class LocalObjectStore
     include ObjectStore
 
-    DEFAULT_IO_QUEUE_CAPACITY =       64
-    DEFAULT_MAX_MMAP_ENTRIES  =      128
-    DEFAULT_MIN_MMAP_SIZE     = 4096_i64
-    CAS_LOCK_STRIPES          =       64
+    # Default bounded queue capacity for the optional isolated I/O worker pool.
+    DEFAULT_IO_QUEUE_CAPACITY = 64
+
+    # Default maximum number of cached `mmap` file mappings when `use_mmap: true`.
+    DEFAULT_MAX_MMAP_ENTRIES = 128
+
+    # Default minimum file size in bytes (4 KiB) eligible for `mmap` caching.
+    DEFAULT_MIN_MMAP_SIZE = 4096_i64
+
+    # :nodoc:
+    CAS_LOCK_STRIPES = 64
     {% if flag?(:unix) %}
       private O_CLOEXEC_FLAG = {{ LibC.has_constant?(:O_CLOEXEC) ? LibC::O_CLOEXEC : 0 }}
     {% end %}
 
-    # Shared atomic counters for the `LocalObjectStore` mmap cache.
+    # Shared atomic telemetry counters for the `LocalObjectStore` `mmap` cache.
     class MmapStats
       @hits = Atomic(Int64).new(0_i64)
       @misses = Atomic(Int64).new(0_i64)
       @evictions = Atomic(Int64).new(0_i64)
       @unmaps = Atomic(Int64).new(0_i64)
 
+      # :nodoc:
       def hit! : Nil
         @hits.add(1_i64)
       end
 
+      # :nodoc:
       def miss! : Nil
         @misses.add(1_i64)
       end
 
+      # :nodoc:
       def eviction! : Nil
         @evictions.add(1_i64)
       end
 
+      # :nodoc:
       def unmap! : Nil
         @unmaps.add(1_i64)
       end
 
+      # Total number of `mmap` cache hits.
       def hits : Int64
         @hits.get
       end
 
+      # Total number of `mmap` cache misses resulting in a new `mmap(2)` call.
       def misses : Int64
         @misses.get
       end
 
+      # Total number of `mmap` cache entries evicted due to `max_mmap_entries`.
       def evictions : Int64
         @evictions.get
       end
 
+      # Total number of mappings released via `munmap(2)`.
       def unmaps : Int64
         @unmaps.get
       end
@@ -68,16 +111,26 @@ module ObjectStore
     # Reference-counted read-only `PROT_READ | MAP_PRIVATE` memory mapping entry
     # cached by `LocalObjectStore` when `use_mmap: true`.
     class MmapEntry
+      # Base pointer of the read-only mapped region.
       getter ptr : Pointer(UInt8)
+
+      # Mapped file size in bytes.
       getter size : Int64
+
+      # File modification timestamp in Unix nanoseconds at mapping time.
       getter mtime_ns : Int64
+
+      # File inode number at mapping time.
       getter ino : UInt64
+
+      # Current atomic reference count protecting the mapping from premature `munmap(2)`.
       getter ref_count : Atomic(Int32)
 
       @unmapped = Atomic(Bool).new(false)
       @last_access = Atomic(UInt64).new(0_u64)
       @stats : MmapStats?
 
+      # Creates a new `MmapEntry` with an initial reference count of `1`.
       def initialize(
         @ptr : Pointer(UInt8),
         @size : Int64,
@@ -88,32 +141,42 @@ module ObjectStore
         @ref_count = Atomic(Int32).new(1)
       end
 
+      # Updates the entry's monotonic LRU access sequence number.
       @[AlwaysInline]
       def touch(seq : UInt64) : Nil
         @last_access.set(seq, :relaxed)
       end
 
+      # Returns the entry's last recorded LRU access sequence number.
       @[AlwaysInline]
       def last_access : UInt64
         @last_access.get(:relaxed)
       end
 
+      # Increments the reference count and returns `self`.
       @[AlwaysInline]
       def retain : self
         @ref_count.add(1)
         self
       end
 
+      # Decrements the reference count, calling `#unmap_once!` when the last
+      # reference is released.
       def release : Nil
         if @ref_count.sub(1) == 1
           unmap_once!
         end
       end
 
+      # Returns `true` if the underlying mapping has been unmapped.
       def unmapped? : Bool
         @unmapped.get
       end
 
+      # Returns a zero-copy read-only `Bytes` view over the entire mapping.
+      #
+      # Raises `IO::Error` if already unmapped or `OverflowError` if `#size`
+      # exceeds `Int32::MAX`.
       def to_slice : Bytes
         raise IO::Error.new("MmapEntry has already been unmapped") if @unmapped.get
         if @size > Int32::MAX.to_i64
@@ -122,6 +185,9 @@ module ObjectStore
         @size == 0_i64 ? Bytes.empty : Bytes.new(@ptr, @size.to_i32)
       end
 
+      # Returns a zero-copy read-only `Bytes` view covering `[offset, offset + length)`.
+      #
+      # Raises `IO::Error` if already unmapped or `ArgumentError` if out of bounds.
       def slice_at(offset : Int64, length : Int32) : Bytes
         raise IO::Error.new("MmapEntry has already been unmapped") if @unmapped.get
         if offset < 0_i64 || length < 0 || offset > @size || length.to_i64 > @size - offset
@@ -132,6 +198,7 @@ module ObjectStore
         length == 0 ? Bytes.empty : Bytes.new(@ptr + offset, length)
       end
 
+      # Idempotently unmaps the memory region via `munmap(2)`.
       def unmap_once! : Nil
         return if @unmapped.swap(true)
         {% if flag?(:unix) %}
@@ -142,29 +209,37 @@ module ObjectStore
         @stats.try(&.unmap!)
       end
 
+      # :nodoc:
       def finalize
         unmap_once!
       end
     end
 
     # Zero-copy seekable read-only `IO` backed by a retained `MmapEntry`.
-    # Supports direct `#slice_at` for zero-allocation segment reads (e.g. Vortex)
-    # without `open`/`pread`/`close` syscalls or buffer copies.
+    #
+    # Returned by `LocalObjectStore#open_read_io` when `use_mmap: true` on Unix
+    # for regular files meeting `min_mmap_size`. Supports direct `#slice_at` for
+    # zero-allocation segment reads without `open`/`pread`/`close` syscalls or
+    # buffer copies.
     class MmapReadIO < IO
+      # Total size of the mapped file in bytes.
       getter size : Int64
 
       @entry : MmapEntry
       @pos : Int64 = 0_i64
       @closed = Atomic(Bool).new(false)
 
+      # Wraps a retained *entry* in a seekable read-only `IO`.
       def initialize(@entry : MmapEntry)
         @size = @entry.size
       end
 
+      # Returns the current read offset in bytes.
       def pos : Int64
         @pos
       end
 
+      # Sets the read offset to *value* bytes from the start of the file.
       def pos=(value : Int) : Int64
         check_open
         target = value.to_i64
@@ -172,6 +247,8 @@ module ObjectStore
         @pos = target
       end
 
+      # Moves the read offset by *offset* relative to *whence* and returns the
+      # new position.
       def seek(offset : Int, whence : IO::Seek = IO::Seek::Set) : Int64
         check_open
         target = case whence
@@ -184,12 +261,14 @@ module ObjectStore
         self.pos = target
       end
 
+      # Resets the read position to `0` and returns `self`.
       def rewind : self
         check_open
         @pos = 0_i64
         self
       end
 
+      # Advances the read position by *bytes_count* bytes.
       def skip(bytes_count : Int) : Nil
         check_open
         raise ArgumentError.new("Negative skip count: #{bytes_count}") if bytes_count < 0
@@ -198,16 +277,22 @@ module ObjectStore
         @pos = target
       end
 
+      # Moves the read position to `#size` (EOF).
       def skip_to_end : Nil
         check_open
         @pos = @size
       end
 
+      # Returns a zero-copy read-only `Bytes` slice covering
+      # `[offset, offset + length)` directly into the mapped pages.
+      #
+      # The returned slice remains valid only until `#close` is called.
       def slice_at(offset : Int64, length : Int32) : Bytes
         check_open
         @entry.slice_at(offset, length)
       end
 
+      # Reads and returns the next byte, or `nil` at EOF.
       def read_byte : UInt8?
         check_open
         return nil if @pos >= @size
@@ -216,6 +301,8 @@ module ObjectStore
         b
       end
 
+      # Copies up to `slice.size` bytes from the mapped region into *slice* and
+      # returns the number of bytes read (`0` at EOF).
       def read(slice : Bytes) : Int32
         check_open
         return 0 if slice.empty? || @pos >= @size
@@ -227,28 +314,37 @@ module ObjectStore
         n
       end
 
+      # Always raises `IO::Error` because `MmapReadIO` is read-only.
       def write(slice : Bytes) : Nil
         raise IO::Error.new("MmapReadIO is read-only")
       end
 
+      # Returns `true` if `#close` has been called.
       def closed? : Bool
         @closed.get
       end
 
+      # Closes this `IO` and releases its reference to the underlying `MmapEntry`.
       def close : Nil
         return if @closed.swap(true)
         @entry.release
       end
 
+      # :nodoc:
       def finalize
         close
       end
     end
 
     # Streaming temp-file-backed `MultipartUpload` for `LocalObjectStore`.
+    #
+    # Streams parts to a sibling temporary file and atomically renames it into
+    # place (with optional `fsync` + parent-directory `fsync`) on `#complete`,
+    # or deletes the temp file on `#abort` or error.
     class LocalMultipartUpload
       include MultipartUpload
 
+      # Logical destination object path in the `LocalObjectStore`.
       getter path : String
 
       @store : LocalObjectStore
@@ -258,13 +354,16 @@ module ObjectStore
       @mutex = Sync::Mutex.new
       @closed = Atomic(Bool).new(false)
 
+      # :nodoc:
       def initialize(@store : LocalObjectStore, @path : String, @full_path : String, @tmp_path : String, @file : File)
       end
 
+      # Returns `true` if `#complete` or `#abort` has been called.
       def closed? : Bool
         @closed.get
       end
 
+      # Appends *data* to the staged temporary file.
       def put_part(data : Bytes) : Nil
         @mutex.synchronize do
           raise IO::Error.new("LocalMultipartUpload for #{@path.inspect} is already closed") if @closed.get
@@ -273,6 +372,8 @@ module ObjectStore
         end
       end
 
+      # Flushes (and `fsync`s when `durable: true`), closes, and atomically
+      # renames the temporary file to the target path.
       def complete : Nil
         @mutex.synchronize do
           raise IO::Error.new("LocalMultipartUpload for #{@path.inspect} is already closed") if @closed.get
@@ -294,6 +395,7 @@ module ObjectStore
         end
       end
 
+      # Closes and deletes the staged temporary file.
       def abort : Nil
         @mutex.synchronize do
           return if @closed.get
@@ -312,11 +414,22 @@ module ObjectStore
       end
     end
 
+    # Root directory for relative object paths (empty string allows direct paths).
     getter root : String
+
+    # Whether mutating operations call `fsync` on written files and parent directories.
     getter? durable : Bool
+
+    # Configured number of isolated I/O worker threads (`0` runs I/O inline).
     getter io_workers : Int32
+
+    # Whether the Unix read-only `mmap` LRU cache is enabled.
     getter? use_mmap : Bool
+
+    # Maximum number of file mappings retained in the `mmap` LRU cache.
     getter max_mmap_entries : Int32
+
+    # Minimum file size in bytes eligible for `mmap` caching.
     getter min_mmap_size : Int64
 
     @canonical_root : String
@@ -333,6 +446,27 @@ module ObjectStore
     {% end %}
     @closed = Atomic(Bool).new(false)
 
+    # Creates a new `LocalObjectStore`.
+    #
+    # - *root*: optional root directory. When non-empty, all paths are resolved
+    #   under *root* and `".."` traversal or escapes outside *root* raise
+    #   `ArgumentError`.
+    # - *durable*: when `true` (default), writes `fsync` both the temp file and
+    #   its parent directory for crash safety. Set to `false` for ephemeral or
+    #   scratch workloads.
+    # - *io_workers*: number of `Fiber::ExecutionContext::Isolated` worker
+    #   threads to offload blocking filesystem syscalls when compiled with
+    #   `-Dexecution_context` (`0` runs I/O inline). Call `#close` to shut down
+    #   workers cleanly.
+    # - *io_queue_capacity*: bounded job queue capacity for the I/O worker pool.
+    # - *use_mmap*: enables the Unix `PROT_READ | MAP_PRIVATE` LRU mapping cache
+    #   for reads, `#get_range`, `#open_read_io`, `#with_mapped_slice`, and
+    #   `#with_mapped_range`.
+    # - *max_mmap_entries*: maximum cached file mappings in the `mmap` LRU cache.
+    # - *min_mmap_size*: minimum file size in bytes eligible for `mmap` caching.
+    #
+    # Raises `ArgumentError` if *io_workers*, *max_mmap_entries*, or
+    # *min_mmap_size* is negative, or if *io_queue_capacity* is not positive.
     def initialize(
       @root : String = "",
       @durable : Bool = true,
@@ -372,6 +506,8 @@ module ObjectStore
       {% end %}
     end
 
+    # Returns `true` when compiled with `-Dexecution_context`, `io_workers > 0`,
+    # and the store has not been closed.
     def io_pool_active? : Bool
       {% if flag?(:execution_context) %}
         !@io_jobs.nil? && !@closed.get
@@ -380,10 +516,13 @@ module ObjectStore
       {% end %}
     end
 
+    # Returns `true` if `#close` has been called.
     def closed? : Bool
       @closed.get
     end
 
+    # Releases all cached `mmap` mappings and shuts down the isolated I/O worker
+    # pool (if active).
     def close : Nil
       return if @closed.swap(true)
       clear_mmap_cache
@@ -392,6 +531,7 @@ module ObjectStore
       {% end %}
     end
 
+    # :nodoc:
     def finalize
       unless @closed.swap(true)
         @mmap_cache.each_value(&.release)
@@ -399,30 +539,37 @@ module ObjectStore
       end
     end
 
+    # Returns the number of entries currently held in the `mmap` LRU cache.
     def mmap_cache_size : Int32
       @mmap_lock.read { @mmap_cache.size }
     end
 
+    # Returns total `mmap` cache hits.
     def mmap_hit_count : Int64
       @mmap_stats.hits
     end
 
+    # Returns total `mmap` cache misses.
     def mmap_miss_count : Int64
       @mmap_stats.misses
     end
 
+    # Returns total `mmap` cache evictions.
     def mmap_eviction_count : Int64
       @mmap_stats.evictions
     end
 
+    # Returns total `munmap(2)` releases performed by the `mmap` cache.
     def mmap_unmap_count : Int64
       @mmap_stats.unmaps
     end
 
+    # Removes any cached `mmap` entry for *path*.
     def invalidate(path : String) : Nil
       invalidate_mmap_full(resolve(path))
     end
 
+    # Evicts and releases all entries currently in the `mmap` LRU cache.
     def clear_mmap_cache : Nil
       entries = @mmap_lock.write do
         vals = @mmap_cache.values
@@ -432,12 +579,17 @@ module ObjectStore
       entries.each(&.release)
     end
 
+    # :nodoc:
     protected def invalidate_mmap_full(full : String) : Nil
       return unless @use_mmap
       removed = @mmap_lock.write { @mmap_cache.delete(full) }
       removed.try(&.release)
     end
 
+    # Resolves logical *path* against `#root`.
+    #
+    # Rejects null bytes, `".."` segments, and any path escaping `#root` with
+    # `ArgumentError`. When `#root` is empty, returns *path* unchanged.
     def resolve(path : String) : String
       raise ArgumentError.new("Invalid null byte in path") if path.includes?('\0')
       return path if @canonical_root.empty?
@@ -472,6 +624,10 @@ module ObjectStore
       false
     end
 
+    # Reads the full contents of the file at *path*.
+    #
+    # Uses the cached `mmap` mapping when `use_mmap: true`, falling back to
+    # standard file I/O. Raises `NotFoundError` if absent or a directory.
     def get(path : String) : Bytes
       full = resolve(path)
       run_io do
@@ -479,6 +635,7 @@ module ObjectStore
       end
     end
 
+    # Reads the file at *path*, returning `nil` if it does not exist.
     def get_if_exists(path : String) : Bytes?
       full = resolve(path)
       run_io do
@@ -490,6 +647,8 @@ module ObjectStore
       end
     end
 
+    # Performs a conditional read of *path* checking `GetOptions#if_match` and
+    # `GetOptions#if_none_match` against the file's stat-derived ETag.
     def get_opts(path : String, options : GetOptions) : Bytes
       full = resolve(path)
       run_io do
@@ -512,6 +671,10 @@ module ObjectStore
       end
     end
 
+    # Reads up to *length* bytes starting at *offset* from *path*.
+    #
+    # Uses the `mmap` cache when `use_mmap: true`, or seeks and reads directly
+    # from the file otherwise.
     def get_range(path : String, offset : Int64, length : Int64) : Bytes
       full = resolve(path)
       run_io do
@@ -524,8 +687,9 @@ module ObjectStore
     end
 
     # Reads a byte range using the read-only `mmap` LRU cache when `use_mmap: true`
-    # on Unix (single memcpy from mapped pages, zero `open`/`pread`/`close` syscalls),
-    # transparently falling back to regular file I/O for small or unmappable files.
+    # on Unix (single `memcpy` from mapped pages, zero `open`/`pread`/`close`
+    # syscalls), transparently falling back to regular file I/O for small or
+    # unmappable files.
     def mmap_get_range(path : String, offset : Int64, length : Int64) : Bytes
       full = resolve(path)
       run_io do
@@ -533,10 +697,17 @@ module ObjectStore
       end
     end
 
-    # Yields a read-only `Bytes` slice of the entire file at `path`.
-    # When `use_mmap: true` on Unix and the file meets `min_mmap_size` (and fits in `Int32`),
-    # yields directly into the cached `PROT_READ | MAP_PRIVATE` mapping with zero copies
-    # and holds a reference count for the duration of the block.
+    # Yields a read-only `Bytes` slice of the entire file at *path*.
+    #
+    # When `use_mmap: true` on Unix and the file meets `min_mmap_size` (and fits
+    # in `Int32`), yields directly into the cached `PROT_READ | MAP_PRIVATE`
+    # mapping with zero copies and retains a reference count for the duration of
+    # the block. Do not retain the yielded slice past the end of the block.
+    #
+    # ```
+    # store = ObjectStore::LocalObjectStore.new("/tmp/data", use_mmap: true)
+    # first_byte = store.with_mapped_slice("payload.bin") { |slice| slice[0]? }
+    # ```
     def with_mapped_slice(path : String, & : Bytes -> T) : T forall T
       full = resolve(path)
       if @use_mmap
@@ -557,8 +728,10 @@ module ObjectStore
     end
 
     # Zero-copy range variant of `#with_mapped_slice`: yields a read-only `Bytes`
-    # slice covering `[offset, offset + length)` directly from the cached mapping
-    # when `use_mmap: true`, or falls back to `#get_range`.
+    # slice covering `[offset, offset + length)` directly from the cached
+    # mapping when `use_mmap: true`, or falls back to `#get_range`.
+    #
+    # Do not retain the yielded slice past the end of the block.
     def with_mapped_range(path : String, offset : Int64, length : Int64, & : Bytes -> T) : T forall T
       full = resolve(path)
       if @use_mmap
@@ -582,6 +755,8 @@ module ObjectStore
       yield get_range(path, offset, length)
     end
 
+    # Returns the byte length of *path* via `File.size`, raising `NotFoundError`
+    # if absent.
     def head_size(path : String) : Int64
       full = resolve(path)
       run_io do
@@ -593,11 +768,15 @@ module ObjectStore
       end
     end
 
+    # Returns `ObjectMeta` populated from `stat(2)` (including `size`,
+    # `last_modified`, and an `e_tag` formatted as `"<inode>-<mtime_ns>-<size>"`).
     def head(path : String) : ObjectMeta
       full = resolve(path)
       run_io { stat_meta_unlocked(path, full) }
     end
 
+    # Opens *path* for reading, yields the `IO` (`MmapReadIO` when `use_mmap: true`
+    # and eligible, otherwise `File`), and closes it when the block exits.
     def open_read(path : String, &)
       file = open_read_io(path)
       begin
@@ -607,6 +786,10 @@ module ObjectStore
       end
     end
 
+    # Opens a seekable read-only `IO` for *path* (`MmapReadIO` when
+    # `use_mmap: true` on Unix and eligible, otherwise `File`).
+    #
+    # The caller must call `#close` on the returned `IO`.
     def open_read_io(path : String) : IO
       full = resolve(path)
       run_io do
@@ -625,7 +808,7 @@ module ObjectStore
 
     # Atomic durable write: writes to a sibling temp file, optionally calls
     # `fsync` (enabled by default), closes, atomically renames into place,
-    # and fsyncs the parent directory.
+    # invalidates any cached `mmap` entry, and `fsync`s the parent directory.
     def put(path : String, data : Bytes) : Nil
       full = resolve(path)
       run_io do
@@ -634,7 +817,8 @@ module ObjectStore
     end
 
     # Atomic create-if-absent write.
-    # Writes and fsyncs a sibling temp file, then atomically publishes it via
+    #
+    # Writes and `fsync`s a sibling temp file, then atomically publishes it via
     # `File.link` (so readers never observe a half-written file, and concurrent
     # writers fail atomically with `File::AlreadyExistsError`), followed by a
     # parent-directory `fsync`. Falls back to `O_CREAT | O_EXCL` on filesystems
@@ -646,6 +830,9 @@ module ObjectStore
       end
     end
 
+    # Performs a conditional write (`PutMode::Overwrite`, `PutMode::Create`, or
+    # `PutMode.update(e_tag)`) using atomic temp+rename and per-path striped
+    # locking for ETag compare-and-swap updates.
     def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
       full = resolve(path)
       case mode.kind
@@ -698,6 +885,9 @@ module ObjectStore
       end
     end
 
+    # Streams writes into a sibling temporary file, atomically renaming it to
+    # *path* (with optional `fsync` + parent-dir `fsync`) on normal block exit,
+    # or deleting the temp file if the block raises.
     def open_write(path : String, &) : Nil
       full = resolve(path)
       tmp = "#{full}.tmp.#{Random::Secure.hex(6)}"
@@ -724,6 +914,7 @@ module ObjectStore
       end
     end
 
+    # Starts a streaming temp-file-backed `LocalMultipartUpload` for *path*.
     def put_multipart(path : String) : MultipartUpload
       full = resolve(path)
       tmp = "#{full}.tmp.#{Random::Secure.hex(6)}"
@@ -734,6 +925,8 @@ module ObjectStore
       LocalMultipartUpload.new(self, path, full, tmp, file)
     end
 
+    # Atomically renames *from* to *to* using `File.rename`, invalidating cached
+    # `mmap` entries and `fsync`ing affected parent directories when `durable: true`.
     def rename(from : String, to : String) : Nil
       from_full = resolve(from)
       to_full = resolve(to)
@@ -802,6 +995,8 @@ module ObjectStore
       end
     end
 
+    # Lists immediate child files and subdirectories under *prefix* without
+    # recursing into nested directories.
     def list_with_delimiter(prefix : String = "") : ListResult
       resolved = resolve(prefix)
       run_io do
@@ -881,11 +1076,14 @@ module ObjectStore
       end
     end
 
+    # Returns `true` if *path* exists and is not a directory.
     def exists?(path : String) : Bool
       full = resolve(path)
       run_io { File.exists?(full) && !File.directory?(full) }
     end
 
+    # Deletes the file at *path* (if present), invalidates its `mmap` cache
+    # entry, and `fsync`s the parent directory when `durable: true`.
     def delete(path : String) : Nil
       full = resolve(path)
       run_io do
@@ -896,6 +1094,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def fsync_parent_dir(full_path : String) : Nil
       fsync_dir(File.dirname(full_path))
     end
@@ -1058,6 +1257,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def run_io(&block : -> T) : T forall T
       {% if flag?(:execution_context) %}
         if jobs = @io_jobs
@@ -1392,5 +1592,6 @@ module ObjectStore
     end
   end
 
+  # Short alias for `LocalObjectStore`.
   alias Local = LocalObjectStore
 end

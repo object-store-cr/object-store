@@ -7,29 +7,75 @@ require "./store"
 require "./range_read_io"
 
 module ObjectStore
-  # Hardened HTTP/HTTPS `ObjectStore` implementation backed by pooled keep-alive
-  # `HTTP::Client` connections with:
-  # - Configurable connect/read/write timeouts
-  # - Exponential backoff + jitter retries on 408/429/5xx & transient network errors
-  # - Automatic 301/302/307/308 redirect following
-  # - Efficient partial reads via HTTP `Range` requests (`206 Partial Content`
-  #   with automatic fallback for `200 OK`) and `HEAD` metadata (`ObjectMeta`)
+  # Hardened HTTP/HTTPS `ObjectStore` implementation (also aliased as
+  # `ObjectStore::Http`) backed by per-origin pooled keep-alive `HTTP::Client`
+  # connections.
+  #
+  # Key capabilities:
+  # - Per-origin keep-alive connection pooling (`max_pool_size`), with
+  #   automatic immediate retry when a reused socket was closed remotely
+  # - Configurable connect, read, and write timeouts
+  # - Exponential backoff with jitter retries on `408`/`429`/`5xx` responses
+  #   (honoring `Retry-After`) and transient socket/TLS errors
+  # - Automatic redirect following (`301`/`302`/`303`/`307`/`308`) with
+  #   cross-origin stripping of `Authorization`, `Cookie`, and
+  #   `Proxy-Authorization` headers
+  # - Efficient partial reads via HTTP `Range` requests (`206 Partial Content`,
+  #   transparently slicing `200 OK` responses and returning `Bytes.empty` on
+  #   `416`) plus seekable `RangeReadIO` via `#open_read` / `#open_read_io`
   # - Conditional reads/writes (`If-Match`, `If-None-Match`)
+  #
+  # ```
+  # headers = HTTP::Headers{"Authorization" => "Bearer my-token"}
+  # store = ObjectStore::HttpObjectStore.new(
+  #   base_url: "https://storage.example.com/datasets",
+  #   default_headers: headers,
+  #   max_retries: 4,
+  #   connect_timeout: 5.seconds,
+  #   read_timeout: 30.seconds,
+  #   max_pool_size: 16,
+  # )
+  #
+  # begin
+  #   slice = store.get_range("2026/events.bin", offset: 0_i64, length: 1024_i64)
+  # ensure
+  #   store.close
+  # end
+  # ```
   class HttpObjectStore
     include ObjectStore
 
-    DEFAULT_MAX_RETRIES     =         3
-    DEFAULT_BASE_BACKOFF_MS =        50
-    DEFAULT_MAX_BACKOFF_MS  = 5_000_i64
+    # Default maximum number of retry attempts after an initial failure.
+    DEFAULT_MAX_RETRIES = 3
+
+    # Default initial exponential backoff delay in milliseconds.
+    DEFAULT_BASE_BACKOFF_MS = 50
+
+    # Default maximum backoff / `Retry-After` delay in milliseconds (5 s).
+    DEFAULT_MAX_BACKOFF_MS = 5_000_i64
+
+    # Default TCP connect timeout.
     DEFAULT_CONNECT_TIMEOUT = 10.seconds
-    DEFAULT_READ_TIMEOUT    = 30.seconds
-    DEFAULT_WRITE_TIMEOUT   = 30.seconds
-    DEFAULT_MAX_REDIRECTS   =  5
-    DEFAULT_MAX_POOL_SIZE   = 16
 
+    # Default socket read timeout.
+    DEFAULT_READ_TIMEOUT = 30.seconds
+
+    # Default socket write timeout.
+    DEFAULT_WRITE_TIMEOUT = 30.seconds
+
+    # Default maximum number of HTTP redirects followed per request.
+    DEFAULT_MAX_REDIRECTS = 5
+
+    # Default maximum number of idle keep-alive connections cached per origin.
+    DEFAULT_MAX_POOL_SIZE = 16
+
+    # HTTP status codes that trigger automatic retries with backoff.
     RETRIABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
-    REDIRECT_STATUS_CODES  = {301, 302, 303, 307, 308}
 
+    # HTTP redirect status codes followed automatically.
+    REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+
+    # :nodoc:
     private struct OriginKey
       getter scheme : String
       getter host : String
@@ -41,21 +87,48 @@ module ObjectStore
       def_equals_and_hash @scheme, @host, @port
     end
 
+    # Base HTTP/HTTPS URL prefixed to relative object paths.
     getter base_url : String
+
+    # Default HTTP headers attached to every request (e.g., `Authorization`).
     getter default_headers : HTTP::Headers
+
+    # Maximum retry attempts on retryable status codes and transient I/O errors.
     getter max_retries : Int32
+
+    # Base backoff delay in milliseconds for exponential retry backoff.
     getter base_backoff_ms : Int32
+
+    # Maximum backoff delay in milliseconds (also caps `Retry-After`).
     getter max_backoff_ms : Int64
+
+    # TCP connect timeout per connection.
     getter connect_timeout : Time::Span
+
+    # Socket read timeout per connection.
     getter read_timeout : Time::Span
+
+    # Socket write timeout per connection.
     getter write_timeout : Time::Span
+
+    # Maximum number of redirects followed per request.
     getter max_redirects : Int32
+
+    # Maximum idle keep-alive connections retained per `(scheme, host, port)` origin.
     getter max_pool_size : Int32
 
     @pool_mutex = Sync::Mutex.new
     @pool = Hash(OriginKey, Array(HTTP::Client)).new
     @closed = Atomic(Bool).new(false)
 
+    # Creates an `HttpObjectStore` rooted at *base_url*.
+    #
+    # Relative object paths are percent-encoded per path segment and joined
+    # onto *base_url*; full `http://` or `https://` URLs passed as *path* are
+    # requested directly.
+    #
+    # Raises `ArgumentError` if *max_retries*, *base_backoff_ms*,
+    # *max_redirects*, or *max_pool_size* is negative.
     def initialize(
       @base_url : String,
       @default_headers : HTTP::Headers = HTTP::Headers.new,
@@ -74,6 +147,8 @@ module ObjectStore
       raise ArgumentError.new("max_pool_size must be non-negative, got #{@max_pool_size}") if @max_pool_size < 0
     end
 
+    # Closes all pooled keep-alive `HTTP::Client` connections and prevents
+    # further connection reuse.
     def close : Nil
       return if @closed.swap(true)
       clients = [] of HTTP::Client
@@ -84,10 +159,13 @@ module ObjectStore
       clients.each { |c| c.close rescue nil }
     end
 
+    # Returns `true` if `#close` has been called.
     def closed? : Bool
       @closed.get
     end
 
+    # Returns the total number of idle connections currently cached across all
+    # origins in the pool.
     def pooled_connections : Int32
       @pool_mutex.synchronize do
         total = 0
@@ -96,6 +174,9 @@ module ObjectStore
       end
     end
 
+    # Fetches the full object body via HTTP `GET`.
+    #
+    # Raises `NotFoundError` on `404` or `Error` on other non-2xx status codes.
     def get(path : String) : Bytes
       url = build_url(path)
       status, _headers, body = execute_request("GET", url, @default_headers)
@@ -108,6 +189,7 @@ module ObjectStore
       body
     end
 
+    # Fetches the object body via HTTP `GET`, returning `nil` on `404`.
     def get_if_exists(path : String) : Bytes?
       url = build_url(path)
       status, _headers, body = execute_request("GET", url, @default_headers)
@@ -116,6 +198,11 @@ module ObjectStore
       raise Error.new("HttpObjectStore GET #{url} failed (#{status}): #{String.new(body)}")
     end
 
+    # Performs a conditional HTTP `GET` sending `If-Match` and/or
+    # `If-None-Match` headers.
+    #
+    # Maps `304` to `NotModifiedError`, `412` to `PreconditionFailedError`, and
+    # `404` to `NotFoundError`.
     def get_opts(path : String, options : GetOptions) : Bytes
       url = build_url(path)
       headers = build_headers
@@ -140,6 +227,12 @@ module ObjectStore
       end
     end
 
+    # Reads up to *length* bytes starting at *offset* using an HTTP
+    # `Range: bytes=start-end` header.
+    #
+    # Handles `206 Partial Content`, falls back to slicing `200 OK` if the
+    # server ignores `Range`, returns `Bytes.empty` on `416`, and raises
+    # `NotFoundError` on `404`.
     def get_range(path : String, offset : Int64, length : Int64) : Bytes
       if length <= 0_i64
         # Verify object exists consistently with MemoryObjectStore & LocalObjectStore
@@ -173,6 +266,10 @@ module ObjectStore
       end
     end
 
+    # Queries object metadata via HTTP `HEAD`, parsing `Content-Length`,
+    # `Last-Modified`, `ETag`, and `x-amz-version-id` / `X-Object-Version`.
+    #
+    # Falls back to `#get` to compute size if the server omits `Content-Length`.
     def head(path : String) : ObjectMeta
       url = build_url(path)
       status, headers, _body = execute_request("HEAD", url, @default_headers)
@@ -199,14 +296,17 @@ module ObjectStore
       )
     end
 
+    # Returns the object's byte length via `#head`.
     def head_size(path : String) : Int64
       head(path).size
     end
 
+    # Returns a seekable `RangeReadIO` backed by HTTP `Range` requests.
     def open_read_io(path : String) : IO
       RangeReadIO.new(self, path)
     end
 
+    # Uploads *data* to *path* via HTTP `PUT`.
     def put(path : String, data : Bytes) : Nil
       url = build_url(path)
       headers = build_headers
@@ -217,6 +317,10 @@ module ObjectStore
       end
     end
 
+    # Performs an atomic create-if-absent HTTP `PUT` with `If-None-Match: *`.
+    #
+    # Returns `true` on `2xx`, `false` on `412` / `409`, and raises `Error` on
+    # unexpected status codes.
     def put_if_absent(path : String, data : Bytes) : Bool
       url = build_url(path)
       headers = build_headers
@@ -228,6 +332,11 @@ module ObjectStore
       raise Error.new("HttpObjectStore conditional PUT #{url} failed (#{status}): #{String.new(body)}")
     end
 
+    # Performs a conditional HTTP `PUT` according to *mode* (`If-None-Match: *`
+    # for `PutMode::Create`, `If-Match` for `PutMode.update`) and returns
+    # `ObjectMeta`.
+    #
+    # Raises `PreconditionFailedError` on `412`, `409`, or `404` during update.
     def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
       url = build_url(path)
       headers = build_headers
@@ -258,6 +367,7 @@ module ObjectStore
       end
     end
 
+    # Checks whether *path* exists via HTTP `HEAD` (`2xx` => `true`, `404` => `false`).
     def exists?(path : String) : Bool
       url = build_url(path)
       status, _headers, _body = execute_request("HEAD", url, @default_headers)
@@ -266,6 +376,7 @@ module ObjectStore
       raise Error.new("HttpObjectStore HEAD #{url} failed (#{status})")
     end
 
+    # Deletes *path* via HTTP `DELETE`, treating `2xx` and `404` as success.
     def delete(path : String) : Nil
       url = build_url(path)
       status, _headers, body = execute_request("DELETE", url, @default_headers)
@@ -273,6 +384,11 @@ module ObjectStore
       raise Error.new("HttpObjectStore DELETE #{url} failed (#{status}): #{String.new(body)}")
     end
 
+    # Lists keys under `#base_url` matching *prefix* via `GET /?prefix=...`.
+    #
+    # Parses `application/json` responses (either a JSON array of strings or an
+    # object with a `"keys"` string array) as well as `text/plain`
+    # newline-delimited key listings. Returns `[] of String` on `404`.
     def list(prefix : String = "") : Array(String)
       url = prefix.empty? ? build_url("") : "#{build_url("")}?prefix=#{URI.encode_www_form(prefix)}"
       status, headers, raw_body = execute_request("GET", url, @default_headers)
@@ -310,7 +426,7 @@ module ObjectStore
     end
 
     # Executes an HTTP request with keep-alive connection pooling, automatic
-    # 301/302/307/308 redirect following, and exponential backoff + jitter
+    # 301/302/303/307/308 redirect following, and exponential backoff + jitter
     # retries on 408/429/5xx and transient network errors.
     private def execute_request(
       method : String,
@@ -546,5 +662,6 @@ module ObjectStore
     end
   end
 
+  # Short alias for `HttpObjectStore`.
   alias Http = HttpObjectStore
 end

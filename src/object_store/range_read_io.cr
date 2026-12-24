@@ -2,25 +2,66 @@ module ObjectStore
   # Seekable read-only `IO` backed by `ObjectStore#head_size` and
   # `ObjectStore#get_range`, with a block-aligned read-ahead LRU cache.
   #
-  # Allows columnar readers (Parquet, Vortex, Arrow IPC, TieredTable) to seek
-  # directly to footers and read projected column ranges from remote object
-  # stores (S3, HTTP) without downloading or buffering entire objects in RAM.
+  # Allows random-access readers (such as columnar formats, archives, or indexed
+  # binary files) to seek directly to footers and read targeted byte ranges from
+  # remote object stores (S3, GCS, Azure, HTTP) without downloading or buffering
+  # entire objects in RAM.
+  #
+  # Large reads spanning more than `chunk_size` bytes whose starting chunk is
+  # not cached issue a single direct `#get_range` call to avoid multiple
+  # sequential network round-trips.
+  #
+  # ```
+  # store = ObjectStore::MemoryObjectStore.new
+  # store.put("archive.bin", ("A" * 1024 + "FOOTER").to_slice)
+  #
+  # io = ObjectStore::RangeReadIO.new(store, "archive.bin", chunk_size: 256, max_cached_chunks: 4)
+  # begin
+  #   io.seek(-6, IO::Seek::End)
+  #   footer = Bytes.new(6)
+  #   io.read_fully(footer)
+  #   String.new(footer) # => "FOOTER"
+  # ensure
+  #   io.close
+  # end
+  # ```
   class RangeReadIO < IO
-    DEFAULT_CHUNK_SIZE        = 256 * 1024 # 256 KiB
-    DEFAULT_MAX_CACHED_CHUNKS = 16         # 4 MiB default per-reader LRU cache
+    # Default aligned read-ahead chunk size (256 KiB).
+    DEFAULT_CHUNK_SIZE = 256 * 1024
 
+    # Default maximum number of cached chunks per reader (16 × 256 KiB = 4 MiB).
+    DEFAULT_MAX_CACHED_CHUNKS = 16
+
+    # Backing `ObjectStore` used for range reads.
     getter store : ObjectStore
+
+    # Object path within `#store`.
     getter path : String
+
+    # Total size of the object in bytes.
     getter size : Int64
+
+    # Aligned read-ahead chunk size in bytes.
     getter chunk_size : Int32
+
+    # Maximum number of chunks retained in this reader's per-instance LRU cache.
     getter max_cached_chunks : Int32
+
+    # Total number of `ObjectStore#get_range` calls issued by this reader.
     getter range_fetch_count : Int64 = 0_i64
+
+    # Total number of chunk reads served from this reader's LRU cache.
     getter cache_hit_count : Int64 = 0_i64
 
     @pos : Int64 = 0_i64
     @closed : Bool = false
     @cache : Hash(Int64, Bytes)
 
+    # Creates a seekable `RangeReadIO` for *path* in *store*.
+    #
+    # If *size* is omitted, `store.head_size(path)` is queried once to determine
+    # the object length. Raises `ArgumentError` if *chunk_size* is non-positive
+    # or *max_cached_chunks* / *size* is negative.
     def initialize(
       @store : ObjectStore,
       @path : String,
@@ -36,10 +77,14 @@ module ObjectStore
       @cache = Hash(Int64, Bytes).new
     end
 
+    # Returns the current read offset in bytes.
     def pos : Int64
       @pos
     end
 
+    # Sets the read offset to *value* bytes from the start of the object.
+    #
+    # Raises `ArgumentError` if *value* is negative.
     def pos=(value : Int) : Int64
       check_open
       target = value.to_i64
@@ -47,6 +92,9 @@ module ObjectStore
       @pos = target
     end
 
+    # Moves the read position by *offset* relative to *whence*
+    # (`IO::Seek::Set`, `IO::Seek::Current`, or `IO::Seek::End`) and returns
+    # the new position.
     def seek(offset : Int, whence : IO::Seek = IO::Seek::Set) : Int64
       check_open
       target = case whence
@@ -62,12 +110,17 @@ module ObjectStore
       self.pos = target
     end
 
+    # Resets the read position to `0` and returns `self`.
     def rewind : self
       check_open
       @pos = 0_i64
       self
     end
 
+    # Advances the read position by *bytes_count* bytes.
+    #
+    # Raises `ArgumentError` if *bytes_count* is negative or `IO::EOFError` if
+    # skipping would move past `#size`.
     def skip(bytes_count : Int) : Nil
       check_open
       raise ArgumentError.new("Negative skip count: #{bytes_count}") if bytes_count < 0
@@ -76,25 +129,30 @@ module ObjectStore
       @pos += bytes_count.to_i64
     end
 
+    # Moves the read position to `#size` (EOF).
     def skip_to_end : Nil
       check_open
       @pos = @size
     end
 
+    # Returns `true` if `#close` has been called.
     def closed? : Bool
       @closed
     end
 
+    # Closes this reader and clears its cached chunks.
     def close : Nil
       return if @closed
       @closed = true
       @cache.clear
     end
 
+    # Returns the number of chunks currently held in this reader's LRU cache.
     def cached_chunks : Int32
       @cache.size
     end
 
+    # Reads and returns the next byte, or `nil` at EOF.
     def read_byte : UInt8?
       check_open
       return nil if @pos >= @size
@@ -106,6 +164,8 @@ module ObjectStore
       chunk.to_unsafe[chunk_offset]
     end
 
+    # Reads up to `slice.size` bytes into *slice* and returns the number of
+    # bytes read (`0` at EOF).
     def read(slice : Bytes) : Int32
       check_open
       return 0 if slice.empty? || @pos >= @size
@@ -146,6 +206,7 @@ module ObjectStore
       copied
     end
 
+    # Always raises `IO::Error` because `RangeReadIO` is read-only.
     def write(slice : Bytes) : Nil
       raise IO::Error.new("RangeReadIO is read-only")
     end

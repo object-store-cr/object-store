@@ -1,16 +1,44 @@
 require "./multipart"
 
-# Pluggable object/file storage interface (Rust `object_store` equivalent).
-# Implement this module to connect S3, GCS, Azure Blob, HTTP, or custom stores.
+# Pluggable object storage interface for Crystal (the Crystal counterpart to
+# Rust's `object_store` crate).
+#
+# Include `ObjectStore` to implement custom storage backends or interact
+# uniformly with built-in and companion drivers:
+#
+# - `MemoryObjectStore` (`ObjectStore::Memory`) — thread-safe in-memory store
+# - `LocalObjectStore` (`ObjectStore::Local`) — crash-safe local filesystem store with optional `mmap` cache and I/O worker pool
+# - `HttpObjectStore` (`ObjectStore::Http`) — HTTP/HTTPS store with `Range` reads, connection pooling, redirects, and retries
+# - `CachingObjectStore` (`ObjectStore::Caching`) — transparent two-tier RAM + local disk caching wrapper
+# - `ObjectStoreRegistry` (`ObjectStore::Registry`) — scheme-based URI router (`file://`, `mem://`, and registered remote/cloud schemes)
+#
+# Companion cloud shards (`object-store-s3`, `object-store-gcs`, and
+# `object-store-azure`) implement this same interface.
+#
+# ```
+# require "object-store"
+#
+# store = ObjectStore::MemoryObjectStore.new
+# store.put("docs/hello.txt", "hello object-store".to_slice)
+#
+# meta = store.head("docs/hello.txt")
+# meta.size # => 18
+#
+# slice = store.get_range("docs/hello.txt", offset: 6_i64, length: 12_i64)
+# String.new(slice) # => "object-store"
+# ```
 module ObjectStore
+  # Current version of the `object-store` shard.
   VERSION = "0.1.0"
 
-  # Base error class for object store operations.
+  # Base error class for all `ObjectStore` operations.
   class Error < Exception
   end
 
-  # Raised when an atomic compare-and-swap / conditional write (`If-None-Match`,
-  # `put_if_absent`, ETag match) fails because the target precondition was not met.
+  # Raised when a conditional write (`#put_if_absent`, `#put_opts` with
+  # `PutMode::Create` or `PutMode.update`, `#copy_if_not_exists`) or conditional
+  # read (`#get_opts` with `if_match:`) fails because the target precondition
+  # was not satisfied.
   class PreconditionFailedError < Error
   end
 
@@ -18,19 +46,34 @@ module ObjectStore
   class NotFoundError < Error
   end
 
-  # Raised when a conditional read (`If-None-Match`) indicates the object has not
-  # changed since the caller's ETag (HTTP 304 Not Modified).
+  # Raised when a conditional read (`#get_opts` with `if_none_match:`) indicates
+  # that the object's ETag matches the caller's ETag (equivalent to HTTP 304 Not
+  # Modified).
   class NotModifiedError < Error
   end
 
-  # Metadata describing a stored object (Rust `object_store::ObjectMeta` equivalent).
+  # Metadata describing a stored object (analogous to Rust's
+  # `object_store::ObjectMeta`).
+  #
+  # Returned by `#head`, `#put_opts`, and inside `ListResult#objects` from
+  # `#list_with_delimiter`.
   struct ObjectMeta
+    # Logical key/path of the object within its store.
     getter path : String
+
+    # Size of the object in bytes.
     getter size : Int64
+
+    # Last modification timestamp, if reported by the backend.
     getter last_modified : Time?
+
+    # Entity tag (ETag) identifying the object's version/content, if available.
     getter e_tag : String?
+
+    # Backend-specific version identifier (e.g., S3 `VersionId` or generation), if available.
     getter version : String?
 
+    # Creates a new `ObjectMeta` describing an object at *path* of *size* bytes.
     def initialize(
       @path : String,
       @size : Int64,
@@ -41,56 +84,111 @@ module ObjectStore
     end
   end
 
-  # Conditional write mode for `ObjectStore#put_opts` (Rust `object_store::PutMode`).
+  # Conditional write mode for `ObjectStore#put_opts` (analogous to Rust's
+  # `object_store::PutMode`).
+  #
+  # ```
+  # store = ObjectStore::MemoryObjectStore.new
+  #
+  # # Create only if absent
+  # meta = store.put_opts("state.json", %({"v":1}).to_slice, mode: ObjectStore::PutMode::Create)
+  #
+  # # Optimistic CAS update guarded by the previous ETag
+  # next_meta = store.put_opts(
+  #   "state.json",
+  #   %({"v":2}).to_slice,
+  #   mode: ObjectStore::PutMode.update(meta.e_tag.not_nil!),
+  # )
+  # ```
   struct PutMode
+    # Discriminator for the write precondition strategy.
     enum Kind
+      # Unconditionally create or overwrite the object.
       Overwrite
+      # Create the object only if it does not already exist.
       Create
+      # Overwrite the object only if its current ETag matches `PutMode#e_tag`.
       Update
     end
 
+    # The selected write mode kind.
     getter kind : Kind
+
+    # Required ETag when `#kind` is `Kind::Update`; `nil` otherwise.
     getter e_tag : String?
 
+    # Creates a `PutMode` with the given *kind* and optional *e_tag*.
+    #
+    # Raises `ArgumentError` if *kind* is `Kind::Update` and *e_tag* is `nil` or empty.
     def initialize(@kind : Kind, @e_tag : String? = nil)
       if @kind.update? && (@e_tag.nil? || @e_tag.not_nil!.empty?)
         raise ArgumentError.new("PutMode.update requires a non-empty e_tag")
       end
     end
 
+    # Returns an unconditional overwrite mode (`Kind::Overwrite`).
     def self.overwrite : PutMode
       new(Kind::Overwrite)
     end
 
+    # Returns a create-if-absent mode (`Kind::Create`).
     def self.create : PutMode
       new(Kind::Create)
     end
 
+    # Returns a compare-and-swap update mode (`Kind::Update`) requiring the
+    # target object's current ETag to match *e_tag*.
     def self.update(e_tag : String) : PutMode
       new(Kind::Update, e_tag)
     end
 
+    # Shorthand constant for `PutMode.overwrite`.
     Overwrite = PutMode.overwrite
-    Create    = PutMode.create
 
+    # Shorthand constant for `PutMode.create`.
+    Create = PutMode.create
+
+    # Returns `true` if this mode is `Kind::Overwrite`.
     def overwrite? : Bool
       @kind.overwrite?
     end
 
+    # Returns `true` if this mode is `Kind::Create`.
     def create? : Bool
       @kind.create?
     end
 
+    # Returns `true` if this mode is `Kind::Update`.
     def update? : Bool
       @kind.update?
     end
   end
 
-  # Conditional read options for `ObjectStore#get_opts` (Rust `object_store::GetOptions`).
+  # Conditional read options for `ObjectStore#get_opts` (analogous to Rust's
+  # `object_store::GetOptions`).
+  #
+  # ```
+  # store = ObjectStore::MemoryObjectStore.new
+  # meta = store.put_opts("config.json", "{}".to_slice)
+  #
+  # # Succeeds only if the object still has the expected ETag
+  # data = store.get_opts("config.json", ObjectStore::GetOptions.new(if_match: meta.e_tag))
+  #
+  # # Raises ObjectStore::NotModifiedError if the object has not changed
+  # begin
+  #   store.get_opts("config.json", ObjectStore::GetOptions.new(if_none_match: meta.e_tag))
+  # rescue ObjectStore::NotModifiedError
+  #   # Cached copy is still fresh
+  # end
+  # ```
   struct GetOptions
+    # Require the object's ETag to match this value, or raise `PreconditionFailedError`.
     getter if_match : String?
+
+    # Require the object's ETag *not* to match this value, or raise `NotModifiedError`.
     getter if_none_match : String?
 
+    # Creates a new `GetOptions` with optional *if_match* and *if_none_match* ETags.
     def initialize(
       @if_match : String? = nil,
       @if_none_match : String? = nil,
@@ -98,11 +196,19 @@ module ObjectStore
     end
   end
 
-  # Result of a delimiter-based listing (`ObjectStore#list_with_delimiter`).
+  # Result of a `/`-delimited hierarchical listing from `#list_with_delimiter`.
+  #
+  # Contains direct child `#objects` immediately under the queried prefix along
+  # with deduplicated `#common_prefixes` (ending in `"/"`) representing nested
+  # directory-like prefixes.
   struct ListResult
+    # Direct child objects at the current prefix level, sorted by `ObjectMeta#path`.
     getter objects : Array(ObjectMeta)
+
+    # Unique child directory prefixes ending in `"/"`, sorted lexicographically.
     getter common_prefixes : Array(String)
 
+    # Creates a new `ListResult` with *objects* and *common_prefixes*.
     def initialize(
       @objects : Array(ObjectMeta) = [] of ObjectMeta,
       @common_prefixes : Array(String) = [] of String,
@@ -110,13 +216,16 @@ module ObjectStore
     end
   end
 
-  # Compares two ETag strings tolerating optional surrounding double-quotes or weak `W/` prefixes.
+  # Compares two ETag strings tolerating optional surrounding double-quotes or
+  # weak `W/` prefixes. Returns `true` unconditionally when *expected* is `"*"`.
   protected def self.etag_matches?(actual : String?, expected : String) : Bool
     return true if expected == "*"
     return false unless actual
     normalize_etag(actual) == normalize_etag(expected)
   end
 
+  # Strips whitespace, optional weak `W/`/`w/` prefixes, and surrounding
+  # double-quotes from *etag*.
   protected def self.normalize_etag(etag : String) : String
     s = etag.strip
     s = s[2..] if s.starts_with?("W/") || s.starts_with?("w/")
@@ -127,35 +236,57 @@ module ObjectStore
     end
   end
 
-  # Pluggable object/file storage interface methods.
+  # Default maximum gap in bytes (64 KiB) for coalescing adjacent or nearby
+  # byte ranges in `#get_ranges`.
   DEFAULT_COALESCE_GAP = 64_i64 * 1024
 
+  # Reads the full contents of the object at *path*.
+  #
+  # Raises `NotFoundError` if the object does not exist.
   abstract def get(path : String) : Bytes
+
+  # Writes *data* to *path*, creating the object or overwriting any existing
+  # object at that path.
   abstract def put(path : String, data : Bytes) : Nil
+
+  # Lists all object keys starting with *prefix* in sorted lexicographical order.
+  #
+  # When *prefix* is empty, returns all keys in the store.
   abstract def list(prefix : String = "") : Array(String)
+
+  # Returns `true` if an object exists at *path*, or `false` otherwise.
   abstract def exists?(path : String) : Bool
+
+  # Deletes the object at *path*.
+  #
+  # Implementations treat deleting a non-existent path as a idempotent no-op.
   abstract def delete(path : String) : Nil
 
-  # Single-RPC conditional fetch: returns the object's bytes if it exists,
-  # or `nil` if not found (avoiding a preceding `exists?` / `HEAD` round-trip).
+  # Single-RPC conditional fetch: returns the object's bytes if it exists, or
+  # `nil` if not found, avoiding a preceding `#exists?` / `HEAD` round-trip.
   def get_if_exists(path : String) : Bytes?
     get(path)
   rescue NotFoundError | File::NotFoundError
     nil
   end
 
-  # Atomic compare-and-swap write: creates the object and returns `true`
-  # only if `path` does not already exist; returns `false` if it exists.
-  # Concrete stores override this with native atomic CAS (`If-None-Match: *`,
-  # `O_CREAT | O_EXCL` / `link(2)`, synchronized check-and-set).
+  # Atomic create-if-absent write: creates the object at *path* with *data* and
+  # returns `true` only if *path* does not already exist; returns `false` if it
+  # already exists without overwriting it.
+  #
+  # Concrete backends override this with native atomic compare-and-swap
+  # semantics (e.g., `If-None-Match: *`, `File.link` / `O_CREAT | O_EXCL`, or
+  # write-locked check-and-set).
   def put_if_absent(path : String, data : Bytes) : Bool
     return false if exists?(path)
     put(path, data)
     true
   end
 
-  # Deletes multiple objects and returns the count of deleted objects.
-  # Remote stores (e.g. `S3ObjectStore`) override this with batch delete APIs.
+  # Deletes all objects in *paths* and returns the number of deleted paths.
+  #
+  # Remote backends (such as `S3ObjectStore`) override this with batch or
+  # concurrent delete APIs.
   def delete_many(paths : Array(String)) : Int32
     count = 0
     paths.each do |path|
@@ -165,6 +296,11 @@ module ObjectStore
     count
   end
 
+  # Reads up to *length* bytes from *path* starting at *offset*.
+  #
+  # Negative *offset* values are clamped to `0`. Returns `Bytes.empty` if
+  # *length* is non-positive or *offset* is at or past EOF. Raises
+  # `NotFoundError` if *path* does not exist.
   def get_range(path : String, offset : Int64, length : Int64) : Bytes
     data = get(path)
     return Bytes.empty if length <= 0_i64
@@ -174,9 +310,21 @@ module ObjectStore
     data[start.to_i32, actual_len]
   end
 
-  # Fetches multiple byte ranges (`{offset, length}` pairs), coalescing nearby
-  # or overlapping ranges within `coalesce_gap` bytes into fewer `get_range`
-  # calls while returning slices in the exact order of `ranges`.
+  # Fetches multiple byte ranges (`{offset, length}` pairs) from *path*,
+  # coalescing overlapping or nearby ranges separated by at most *coalesce_gap*
+  # bytes (default `DEFAULT_COALESCE_GAP`, 64 KiB) into fewer `#get_range`
+  # calls.
+  #
+  # Returned slices match the exact order and length of *ranges*. Raises
+  # `NotFoundError` if *path* does not exist.
+  #
+  # ```
+  # store = ObjectStore::MemoryObjectStore.new
+  # store.put("data.bin", "0123456789abcdef".to_slice)
+  #
+  # slices = store.get_ranges("data.bin", [{0_i64, 4_i64}, {10_i64, 6_i64}])
+  # slices.map { |s| String.new(s) } # => ["0123", "abcdef"]
+  # ```
   def get_ranges(
     path : String,
     ranges : Array({Int64, Int64}),
@@ -249,19 +397,25 @@ module ObjectStore
     results
   end
 
+  # Returns the byte length of the object at *path*, raising `NotFoundError` if
+  # absent.
   def head_size(path : String) : Int64
     get(path).size.to_i64
   end
 
-  # Returns metadata (`ObjectMeta`) for the object at `path`, raising
+  # Returns metadata (`ObjectMeta`) for the object at *path*, raising
   # `NotFoundError` if absent.
   def head(path : String) : ObjectMeta
     ObjectMeta.new(path: path, size: head_size(path))
   end
 
-  # Conditional write supporting `PutMode::Overwrite`, `PutMode::Create`, and
-  # `PutMode.update(e_tag)`, raising `PreconditionFailedError` on mismatch or
-  # create collision.
+  # Performs a conditional write using *mode* (`PutMode::Overwrite`,
+  # `PutMode::Create`, or `PutMode.update(e_tag)`) and returns the resulting
+  # `ObjectMeta`.
+  #
+  # Raises `PreconditionFailedError` if `PutMode::Create` collides with an
+  # existing object or if `PutMode.update` fails because the object is missing
+  # or its ETag does not match.
   def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
     case mode.kind
     when .overwrite?
@@ -291,8 +445,11 @@ module ObjectStore
     end
   end
 
-  # Conditional read supporting `if_match` (`PreconditionFailedError` on mismatch)
-  # and `if_none_match` (`NotModifiedError` on match).
+  # Performs a conditional read of *path* honoring *options*.
+  #
+  # - Raises `NotFoundError` if the object does not exist.
+  # - Raises `PreconditionFailedError` if `options.if_match` does not match.
+  # - Raises `NotModifiedError` if `options.if_none_match` matches.
   def get_opts(path : String, options : GetOptions) : Bytes
     if options.if_match || options.if_none_match
       meta = head(path)
@@ -312,14 +469,16 @@ module ObjectStore
     get(path)
   end
 
-  # Copies an object from `from` to `to`, overwriting `to` if it exists.
+  # Copies an object from *from* to *to*, overwriting *to* if it already exists.
+  #
+  # Raises `NotFoundError` if *from* does not exist.
   def copy(from : String, to : String) : Nil
     data = get(from)
     put(to, data)
   end
 
-  # Copies an object from `from` to `to`, raising `PreconditionFailedError`
-  # if `to` already exists.
+  # Copies an object from *from* to *to*, raising `PreconditionFailedError` if
+  # *to* already exists or `NotFoundError` if *from* does not exist.
   def copy_if_not_exists(from : String, to : String) : Nil
     data = get(from)
     unless put_if_absent(to, data)
@@ -327,7 +486,9 @@ module ObjectStore
     end
   end
 
-  # Moves an object from `from` to `to`, overwriting `to` if it exists.
+  # Moves an object from *from* to *to*, overwriting *to* if it already exists.
+  #
+  # Raises `NotFoundError` if *from* does not exist.
   def rename(from : String, to : String) : Nil
     if from == to
       # Ensure source exists
@@ -338,8 +499,19 @@ module ObjectStore
     delete(from)
   end
 
-  # Lists objects and common `/`-delimited directory prefixes immediately
-  # under `prefix` (Rust `object_store::ObjectStore::list_with_delimiter`).
+  # Lists direct child objects and `/`-delimited common prefixes immediately
+  # under *prefix* (analogous to Rust's
+  # `object_store::ObjectStore::list_with_delimiter`).
+  #
+  # ```
+  # store = ObjectStore::MemoryObjectStore.new
+  # store.put("logs/2026/a.log", "a".to_slice)
+  # store.put("logs/readme.txt", "hi".to_slice)
+  #
+  # res = store.list_with_delimiter("logs/")
+  # res.objects.map(&.path) # => ["logs/readme.txt"]
+  # res.common_prefixes     # => ["logs/2026/"]
+  # ```
   def list_with_delimiter(prefix : String = "") : ListResult
     keys = list(prefix)
     objects = [] of ObjectMeta
@@ -362,13 +534,28 @@ module ObjectStore
     ListResult.new(objects: objects, common_prefixes: prefixes.to_a.sort!)
   end
 
-  # Starts a streaming multipart upload for `path`.
+  # Starts a streaming multipart upload for *path* and returns a
+  # `MultipartUpload` handle.
+  #
+  # Call `MultipartUpload#put_part` one or more times, then
+  # `MultipartUpload#complete` to publish the object (or `MultipartUpload#abort`
+  # to discard it).
   def put_multipart(path : String) : MultipartUpload
     BufferedMultipartUpload.new(self, path)
   end
 
-  # Block helper for `put_multipart`: automatically completes on normal exit
-  # and aborts on exception.
+  # Block helper for `#put_multipart`: yields a `MultipartUpload`, automatically
+  # calling `MultipartUpload#complete` on normal exit and
+  # `MultipartUpload#abort` if the block raises.
+  #
+  # ```
+  # store = ObjectStore::MemoryObjectStore.new
+  # store.put_multipart("archive.bin") do |upload|
+  #   upload.put_part("part-1-".to_slice)
+  #   upload.put_part("part-2".to_slice)
+  # end
+  # String.new(store.get("archive.bin")) # => "part-1-part-2"
+  # ```
   def put_multipart(path : String, &) : Nil
     upload = put_multipart(path)
     begin
@@ -380,6 +567,16 @@ module ObjectStore
     end
   end
 
+  # Opens a seekable read-only `IO` for *path*, yields it to the block, and
+  # ensures the `IO` is closed before returning.
+  #
+  # ```
+  # store.open_read("data/file.bin") do |io|
+  #   io.seek(-8, IO::Seek::End)
+  #   footer = Bytes.new(8)
+  #   io.read_fully(footer)
+  # end
+  # ```
   def open_read(path : String, &)
     io = open_read_io(path)
     begin
@@ -389,11 +586,23 @@ module ObjectStore
     end
   end
 
-  # Opens a seekable `IO` for streaming reads. Caller owns and must `#close` it.
+  # Opens a seekable read-only `IO` for *path*.
+  #
+  # The caller owns the returned `IO` and must call `#close` when finished.
+  # Remote and caching backends return a `RangeReadIO`, while `LocalObjectStore`
+  # returns a `File` or `LocalObjectStore::MmapReadIO`.
   def open_read_io(path : String) : IO
     IO::Memory.new(get(path), writable: false)
   end
 
+  # Opens a writable `IO` for *path*, yields it to the block, and commits the
+  # written bytes on normal exit.
+  #
+  # ```
+  # store.open_write("reports/summary.txt") do |io|
+  #   io << "total: " << 42 << '\n'
+  # end
+  # ```
   def open_write(path : String, &) : Nil
     io = IO::Memory.new
     yield io

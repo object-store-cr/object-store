@@ -7,33 +7,73 @@ require "./store"
 require "./range_read_io"
 
 module ObjectStore
-  # Shared, thread-safe Two-Tier (RAM + optional local NVMe disk) caching
-  # `ObjectStore` wrapper.
+  # Shared, thread-safe two-tier (RAM + optional local disk) caching
+  # `ObjectStore` wrapper (also aliased as `ObjectStore::Caching`).
   #
-  # Designed to wrap remote stores (e.g. `S3ObjectStore`, `HttpObjectStore`)
-  # and be shared across all queries and `RangeReadIO` opens so closing a
-  # reader does not discard hot Parquet/Vortex footers, column blocks,
-  # companion `.cidx`/`.fts` sidecars, or `head_size` metadata.
+  # Designed to wrap remote or high-latency stores (e.g., `HttpObjectStore`,
+  # S3, GCS, Azure) and be shared across concurrent readers and `RangeReadIO`
+  # instances so closing a reader does not discard hot file footers, frequently
+  # read byte ranges, small metadata/index objects, or `head`/`head_size`
+  # metadata.
   #
-  # Caches three kinds of data:
-  # 1. `head_size(path)` in a bounded LRU (eliminating repeated `HEAD` RPCs).
-  # 2. Whole small objects (`get` / `get_if_exists` up to `max_object_cache_bytes`)
-  #    with configurable `metadata_ttl` for mutable metadata paths (e.g.
-  #    `_manifest/latest.json`) and permanent caching for immutable data/index paths.
-  # 3. Aligned byte ranges (`get_range` in `block_size` blocks, default 256 KiB)
-  #    in an in-memory LRU and an optional local NVMe disk cache directory
-  #    (`disk_cache_dir`, `max_disk_bytes`) using deterministic SHA-256 keys,
-  #    atomic temp+rename writes, and LRU byte eviction.
+  # Caches three categories of data:
+  # 1. Object size and metadata (`#head_size`, `#head`) in bounded LRU caches
+  #    (`max_head_entries`), eliminating repeated `HEAD` RPCs.
+  # 2. Whole small objects (`#get` / `#get_if_exists` up to
+  #    `max_object_cache_bytes`) with configurable `metadata_ttl` for mutable
+  #    paths (e.g., `latest.json`, watermarks) and permanent caching for
+  #    immutable objects.
+  # 3. Aligned byte ranges (`#get_range` split into `block_size` blocks,
+  #    default 256 KiB) in an in-memory LRU (`max_memory_bytes`) and an optional
+  #    persistent local disk cache (`disk_cache_dir`, `max_disk_bytes`) using
+  #    deterministic SHA-256 keys, atomic temp+rename writes, warm-start
+  #    discovery, bounded open-FD pooling (`max_open_disk_fds`), single-flight
+  #    request deduplication, and write-through invalidation.
+  #
+  # ```
+  # remote = ObjectStore::HttpObjectStore.new("https://datasets.example.com")
+  # store = ObjectStore::CachingObjectStore.new(
+  #   inner: remote,
+  #   max_memory_bytes: 128_i64 * 1024 * 1024,     # 128 MiB RAM LRU
+  #   max_object_cache_bytes: 4_i64 * 1024 * 1024, # cache whole objects <= 4 MiB
+  #   block_size: 256 * 1024,                      # 256 KiB aligned range blocks
+  #   disk_cache_dir: "/tmp/object-store-cache",
+  #   max_disk_bytes: 2_i64 * 1024 * 1024 * 1024, # 2 GiB disk LRU
+  #   metadata_ttl: 5.seconds,
+  #   mutable_path_matcher: ->(path : String) { path.ends_with?("/manifest.json") },
+  #   never_cache_matcher: ->(path : String) { path.starts_with?("ephemeral/") },
+  # )
+  #
+  # begin
+  #   slice = store.get_range("2026/archive.bin", offset: 0_i64, length: 4096_i64)
+  #   puts "hits=#{store.cache_hits} misses=#{store.cache_misses} disk_hits=#{store.disk_hits}"
+  # ensure
+  #   store.close
+  # end
+  # ```
   class CachingObjectStore
     include ObjectStore
 
-    DEFAULT_BLOCK_SIZE             = 256 * 1024                 # 256 KiB
-    DEFAULT_MAX_MEMORY_BYTES       = 256_i64 * 1024 * 1024      # 256 MiB
-    DEFAULT_MAX_OBJECT_CACHE_BYTES = 4_i64 * 1024 * 1024        # 4 MiB
-    DEFAULT_MAX_DISK_BYTES         = 4_i64 * 1024 * 1024 * 1024 # 4 GiB
-    DEFAULT_MAX_HEAD_ENTRIES       = 16_384
-    DEFAULT_METADATA_TTL           = 2.seconds
-    DEFAULT_MAX_OPEN_DISK_FDS      = 128
+    # Default aligned byte-range block size (256 KiB).
+    DEFAULT_BLOCK_SIZE = 256 * 1024 # 256 KiB
+
+    # Default in-memory LRU capacity in bytes (256 MiB).
+    DEFAULT_MAX_MEMORY_BYTES = 256_i64 * 1024 * 1024 # 256 MiB
+
+    # Default maximum whole-object size eligible for whole-object caching (4 MiB).
+    DEFAULT_MAX_OBJECT_CACHE_BYTES = 4_i64 * 1024 * 1024 # 4 MiB
+
+    # Default on-disk LRU cache capacity in bytes (4 GiB).
+    DEFAULT_MAX_DISK_BYTES = 4_i64 * 1024 * 1024 * 1024 # 4 GiB
+
+    # Default maximum entries in the `#head` and `#head_size` LRU caches.
+    DEFAULT_MAX_HEAD_ENTRIES = 16_384
+
+    # Default TTL for cached mutable metadata paths (2 seconds).
+    DEFAULT_METADATA_TTL = 2.seconds
+
+    # Default maximum open file descriptors kept cached for disk-cache `pread(2)` reads.
+    DEFAULT_MAX_OPEN_DISK_FDS = 128
 
     private WHOLE_OBJECT_BLOCK_IDX = -1_i64
     private MUTATION_EPOCH_STRIPES =    256
@@ -151,16 +191,37 @@ module ObjectStore
       end
     end
 
+    # Underlying `ObjectStore` wrapped by this cache.
     getter inner : ObjectStore
+
+    # Aligned block size in bytes used for range caching.
     getter block_size : Int32
+
+    # Maximum RAM budget in bytes for cached blocks and whole objects.
     getter max_memory_bytes : Int64
+
+    # Maximum byte size of a single whole object cached by `#get` / `#get_if_exists`.
     getter max_object_cache_bytes : Int64
+
+    # Optional local directory for the tier-2 disk cache (`nil` disables disk caching).
     getter disk_cache_dir : String?
+
+    # Maximum disk budget in bytes for the tier-2 disk cache.
     getter max_disk_bytes : Int64
+
+    # Maximum entries cached for `#head_size` and `#head`.
     getter max_head_entries : Int32
+
+    # Maximum number of open disk-cache file descriptors retained for fast `pread(2)`.
     getter max_open_disk_fds : Int32
+
+    # Time-to-live applied to mutable paths matched by `#mutable_path?`.
     getter metadata_ttl : Time::Span
+
+    # Custom predicate identifying paths that must bypass all cache layers.
     getter never_cache_matcher : Proc(String, Bool)?
+
+    # Whether returned `Bytes` slices are defensively copied from RAM cache buffers.
     getter? copy_on_read : Bool
 
     @mutable_path_matcher : Proc(String, Bool)?
@@ -199,6 +260,25 @@ module ObjectStore
     @disk_hits = Atomic(Int64).new(0_i64)
     @evictions = Atomic(Int64).new(0_i64)
 
+    # Creates a `CachingObjectStore` wrapping *inner*.
+    #
+    # - *max_memory_bytes*: RAM LRU budget (`0` disables RAM caching).
+    # - *max_object_cache_bytes*: maximum whole-object size cached by `#get` / `#get_if_exists`.
+    # - *block_size*: aligned block size in bytes for `#get_range` caching.
+    # - *disk_cache_dir*: optional local directory enabling the tier-2 disk cache
+    #   (existing `.bin` entries are discovered on startup for warm starts).
+    # - *max_disk_bytes*: on-disk LRU budget (`0` disables disk caching).
+    # - *max_head_entries*: maximum cached entries for `#head_size` and `#head`.
+    # - *metadata_ttl*: TTL for mutable paths (`<= 0` disables caching mutable paths).
+    # - *mutable_path_matcher*: optional predicate overriding built-in mutable path rules.
+    # - *never_cache_matcher*: optional predicate overriding built-in never-cache rules.
+    # - *copy_on_read*: when `true` (default), copies slices out of RAM cache buffers
+    #   so caller mutations cannot corrupt cached data. Set `false` only if callers
+    #   treat returned `Bytes` strictly as read-only.
+    # - *max_open_disk_fds*: maximum open disk-cache file descriptors kept pooled.
+    #
+    # Raises `ArgumentError` if *block_size* is non-positive or any capacity
+    # limit is negative.
     def initialize(
       @inner : ObjectStore,
       @max_memory_bytes : Int64 = DEFAULT_MAX_MEMORY_BYTES,
@@ -237,10 +317,12 @@ module ObjectStore
       fds_to_close.each { |fd| LibC.close(fd) }
     end
 
+    # Returns the number of currently cached open file descriptors for the disk cache.
     def open_fd_count : Int32
       @mutex.synchronize { @open_fd_count }
     end
 
+    # :nodoc:
     def finalize
       node = @fd_head
       while node
@@ -254,34 +336,44 @@ module ObjectStore
       @open_fd_count = 0
     end
 
+    # Total cache hits across RAM, disk, `#head_size`, and `#head` (including
+    # coalesced single-flight follower reads).
     def cache_hits : Int64
       @cache_hits.get
     end
 
+    # Total cache misses forwarded to `#inner`.
     def cache_misses : Int64
       @cache_misses.get
     end
 
+    # Total reads served from the tier-2 local disk cache.
     def disk_hits : Int64
       @disk_hits.get
     end
 
+    # Total LRU evictions across RAM, disk, and head/metadata caches.
     def evictions : Int64
       @evictions.get
     end
 
+    # Current RAM usage in bytes across cached blocks and whole objects.
     def memory_used_bytes : Int64
       @mutex.synchronize { @memory_used_bytes }
     end
 
+    # Current disk usage in bytes tracked by the tier-2 disk cache.
     def disk_used_bytes : Int64
       @mutex.synchronize { @disk_used_bytes }
     end
 
+    # Current number of entries in the `#head_size` LRU cache.
     def head_cache_size : Int32
       @mutex.synchronize { @head_cache.size }
     end
 
+    # Returns the byte length of *path*, serving from the head LRU cache when
+    # cached and fresh.
     def head_size(path : String) : Int64
       if never_cache_path?(path)
         @cache_misses.add(1_i64)
@@ -300,6 +392,8 @@ module ObjectStore
       size
     end
 
+    # Returns `ObjectMeta` for *path*, serving from the metadata LRU cache when
+    # cached and fresh.
     def head(path : String) : ObjectMeta
       if never_cache_path?(path)
         @cache_misses.add(1_i64)
@@ -319,6 +413,9 @@ module ObjectStore
       meta
     end
 
+    # Reads the full object at *path*, checking RAM cache, then disk cache (for
+    # immutable paths), and finally `#inner`, caching whole objects up to
+    # `#max_object_cache_bytes`.
     def get(path : String) : Bytes
       if never_cache_path?(path)
         @cache_misses.add(1_i64)
@@ -347,6 +444,9 @@ module ObjectStore
       data
     end
 
+    # Reads the full object at *path* or returns `nil` if absent, using the RAM
+    # and disk caches for hits and caching fetched objects up to
+    # `#max_object_cache_bytes`.
     def get_if_exists(path : String) : Bytes?
       if never_cache_path?(path)
         @cache_misses.add(1_i64)
@@ -376,6 +476,8 @@ module ObjectStore
       data
     end
 
+    # Delegates conditional reads with `if_match` or `if_none_match` directly to
+    # `#inner`; falls back to cached `#get` when neither precondition is set.
     def get_opts(path : String, options : GetOptions) : Bytes
       if options.if_match.nil? && options.if_none_match.nil?
         return get(path)
@@ -383,6 +485,9 @@ module ObjectStore
       @inner.get_opts(path, options)
     end
 
+    # Reads up to *length* bytes starting at *offset* from *path* via aligned
+    # `#block_size` blocks, serving hits from RAM or the tier-2 disk cache and
+    # deduplicating concurrent misses for the same block via single-flight.
     def get_range(path : String, offset : Int64, length : Int64) : Bytes
       if length <= 0_i64
         head_size(path)
@@ -521,10 +626,13 @@ module ObjectStore
       buf_io.to_slice
     end
 
+    # Returns a seekable `RangeReadIO` whose chunk size matches `#block_size`.
     def open_read_io(path : String) : IO
       RangeReadIO.new(self, path, chunk_size: @block_size)
     end
 
+    # Streams writes through to `#inner` and invalidates all cached entries for
+    # *path* on completion (or error).
     def open_write(path : String, &) : Nil
       nested : Array(CachingObjectStore)? = nil
       target : ObjectStore = @inner
@@ -562,68 +670,82 @@ module ObjectStore
       end
     end
 
+    # Starts a multipart upload on `#inner` wrapped so `#invalidate` is called
+    # for *path* when the upload completes.
     def put_multipart(path : String) : MultipartUpload
       CachingMultipartUpload.new(@inner.put_multipart(path), self, path)
     end
 
+    # Writes *data* to `#inner` and invalidates all cached entries for *path*.
     def put(path : String, data : Bytes) : Nil
       @inner.put(path, data)
       invalidate(path)
     end
 
+    # Delegates `#put_if_absent` to `#inner` and invalidates *path* if created.
     def put_if_absent(path : String, data : Bytes) : Bool
       created = @inner.put_if_absent(path, data)
       invalidate(path) if created
       created
     end
 
+    # Delegates `#put_opts` to `#inner` and invalidates *path* upon success.
     def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
       meta = @inner.put_opts(path, data, mode)
       invalidate(path)
       meta
     end
 
+    # Delegates `#copy` to `#inner` and invalidates destination *to*.
     def copy(from : String, to : String) : Nil
       @inner.copy(from, to)
       invalidate(to)
     end
 
+    # Delegates `#copy_if_not_exists` to `#inner` and invalidates destination *to*.
     def copy_if_not_exists(from : String, to : String) : Nil
       @inner.copy_if_not_exists(from, to)
       invalidate(to)
     end
 
+    # Delegates `#rename` to `#inner` and invalidates both *from* and *to*.
     def rename(from : String, to : String) : Nil
       @inner.rename(from, to)
       invalidate(from)
       invalidate(to) unless from == to
     end
 
+    # Delegates `#delete` to `#inner` and invalidates *path*.
     def delete(path : String) : Nil
       @inner.delete(path)
       invalidate(path)
     end
 
+    # Delegates `#delete_many` to `#inner` and invalidates every path in *paths*.
     def delete_many(paths : Array(String)) : Int32
       deleted = @inner.delete_many(paths)
       paths.each { |p| invalidate(p) }
       deleted
     end
 
+    # Delegates `#list` directly to `#inner` (listings are never cached).
     def list(prefix : String = "") : Array(String)
       @inner.list(prefix)
     end
 
+    # Delegates `#list_with_delimiter` directly to `#inner`.
     def list_with_delimiter(prefix : String = "") : ListResult
       @inner.list_with_delimiter(prefix)
     end
 
+    # Delegates `#exists?` directly to `#inner`.
     def exists?(path : String) : Bool
       @inner.exists?(path)
     end
 
-    # Removes all cached head_size, RAM, and NVMe disk entries for `path`
-    # in O(cached blocks for path) time without hashing under `@mutex`.
+    # Removes all cached head, metadata, RAM, and disk entries for *path* in
+    # O(cached blocks for path) time and bumps the path's mutation epoch to
+    # fence out concurrent stale cache fills.
     def invalidate(path : String) : Nil
       to_unlink = [] of String
       fds_to_close = [] of Int32
@@ -676,7 +798,8 @@ module ObjectStore
       to_unlink.each { |p| File.delete?(p) }
     end
 
-    # Clears all cached entries from RAM and NVMe disk.
+    # Clears all cached entries from RAM and local disk, closing cached file
+    # descriptors and unlinking cached disk files.
     def clear : Nil
       to_unlink = [] of String
       fds_to_close = [] of Int32
@@ -711,6 +834,12 @@ module ObjectStore
       to_unlink.each { |p| File.delete?(p) }
     end
 
+    # Returns `true` if *path* is treated as mutable metadata subject to
+    # `#metadata_ttl` (and excluded from permanent disk caching).
+    #
+    # Uses the custom `mutable_path_matcher` proc if provided; otherwise matches
+    # `latest.json`, `*/latest.json`, `watermark`, `watermark.*`, `*/watermark*`,
+    # `_locks/*`, `_leases/*`, `*.lock`, `*.lease`, and `*.tombstone*`.
     def mutable_path?(path : String) : Bool
       if matcher = @mutable_path_matcher
         return matcher.call(path)
@@ -729,6 +858,11 @@ module ObjectStore
         path.includes?(".tombstone")
     end
 
+    # Returns `true` if *path* bypasses all cache tiers completely.
+    #
+    # Matches the custom `never_cache_matcher` proc if provided (otherwise
+    # `_leases/*`, `_locks/*`, `*.lease`, `*.lock`, and `*.tombstone*`), and
+    # also returns `true` for any `#mutable_path?` when `#metadata_ttl <= 0`.
     def never_cache_path?(path : String) : Bool
       if matcher = @never_cache_matcher
         return true if matcher.call(path)
@@ -1698,5 +1832,6 @@ module ObjectStore
     end
   end
 
+  # Short alias for `CachingObjectStore`.
   alias Caching = CachingObjectStore
 end

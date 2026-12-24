@@ -1,11 +1,14 @@
 name: object-store
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
 description: |
   Pluggable ObjectStore abstraction (Memory, Local, HTTP Range, Two-Tier Caching) and URI registry for Crystal.
+
+homepage: https://github.com/object-store-cr/object-store
+repository: https://github.com/object-store-cr/object-store
+documentation: https://object-store-cr.github.io/object-store
 
 crystal: '>= 1.22.0'
 license: MIT

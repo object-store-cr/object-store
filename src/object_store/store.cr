@@ -29,7 +29,7 @@ require "./multipart"
 # ```
 module ObjectStore
   # Current version of the `object-store` shard.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 
   # Base error class for all `ObjectStore` operations.
   class Error < Exception

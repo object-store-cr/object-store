@@ -32,7 +32,7 @@ Add `object-store` to your application's `shard.yml` (requires Crystal `>= 1.22.
 dependencies:
   object-store:
     github: object-store-cr/object-store
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`.

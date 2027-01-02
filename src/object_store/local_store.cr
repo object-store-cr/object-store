@@ -1153,7 +1153,8 @@ module ObjectStore
         rescue File::AlreadyExistsError
           false
         rescue ex : File::Error
-          if ex.os_error.in?(Errno::EPERM, Errno::EOPNOTSUPP)
+          unsupported_link = {% if flag?(:unix) %} ex.os_error.in?(Errno::EPERM, Errno::EOPNOTSUPP) {% else %} true {% end %}
+          if unsupported_link
             created = put_if_absent_excl(full, data)
             if created
               invalidate_mmap_full(full)

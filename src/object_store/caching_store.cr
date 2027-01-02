@@ -314,7 +314,7 @@ module ObjectStore
           close_disk_node_fd_locked(node, fds_to_close)
         end
       end
-      fds_to_close.each { |fd| LibC.close(fd) }
+      fds_to_close.each { |fd| close_fd(fd) }
     end
 
     # Returns the number of currently cached open file descriptors for the disk cache.
@@ -328,7 +328,7 @@ module ObjectStore
       while node
         fd = node.fd
         node.fd = -1
-        LibC.close(fd) if fd >= 0
+        close_fd(fd) if fd >= 0
         node = node.fd_next
       end
       @fd_head = nil
@@ -794,7 +794,7 @@ module ObjectStore
         end
       end
 
-      fds_to_close.each { |fd| LibC.close(fd) }
+      fds_to_close.each { |fd| close_fd(fd) }
       to_unlink.each { |p| File.delete?(p) }
     end
 
@@ -830,7 +830,7 @@ module ObjectStore
         @unmapped_disk_entries = 0
         @disk_used_bytes = 0_i64
       end
-      fds_to_close.each { |fd| LibC.close(fd) }
+      fds_to_close.each { |fd| close_fd(fd) }
       to_unlink.each { |p| File.delete?(p) }
     end
 
@@ -1573,24 +1573,34 @@ module ObjectStore
         end
       end
 
-      fds_to_close.each { |fd| LibC.close(fd) }
+      fds_to_close.each { |fd| close_fd(fd) }
       to_unlink.each { |p| File.delete?(p) }
     end
 
+    private def close_fd(fd : Int32) : Nil
+      {% if flag?(:unix) %}
+        LibC.close(fd)
+      {% end %}
+    end
+
     private def pread_exact(fd : Int32, dst : Bytes) : Bool
-      total = 0
-      target = dst.size
-      ptr = dst.to_unsafe
-      while total < target
-        n = LibC.pread(fd, (ptr + total).as(Void*), (target - total).to_u64, total.to_i64)
-        if n < 0
-          next if Errno.value == Errno::EINTR
-          return false
+      {% if flag?(:unix) %}
+        total = 0
+        target = dst.size
+        ptr = dst.to_unsafe
+        while total < target
+          n = LibC.pread(fd, (ptr + total).as(Void*), (target - total).to_u64, total.to_i64)
+          if n < 0
+            next if Errno.value == Errno::EINTR
+            return false
+          end
+          return false if n == 0
+          total += n.to_i32
         end
-        return false if n == 0
-        total += n.to_i32
-      end
-      true
+        true
+      {% else %}
+        false
+      {% end %}
     end
 
     # Completes a mapped NVMe disk hit (started under Lock #1): performs `pread`
@@ -1610,14 +1620,23 @@ module ObjectStore
       opened_fd = -1
       ok = false
 
-      if pinned_fd >= 0
-        ok = pread_exact(pinned_fd, buf)
-      else
-        opened_fd = LibC.open(dpath.to_unsafe, LibC::O_RDONLY | LibC::O_CLOEXEC)
-        if opened_fd >= 0
-          ok = pread_exact(opened_fd, buf)
+      {% if flag?(:unix) %}
+        if pinned_fd >= 0
+          ok = pread_exact(pinned_fd, buf)
+        else
+          opened_fd = LibC.open(dpath.to_unsafe, LibC::O_RDONLY | LibC::O_CLOEXEC)
+          if opened_fd >= 0
+            ok = pread_exact(opened_fd, buf)
+          end
         end
-      end
+      {% else %}
+        begin
+          File.open(dpath, "rb") { |f| f.read_fully(buf) }
+          ok = true
+        rescue
+          ok = false
+        end
+      {% end %}
 
       fds_to_close = [] of Int32
       unless ok
@@ -1637,7 +1656,7 @@ module ObjectStore
             remove_disk_node_locked(node, dummy_unlink, fds_to_close, remove_from_path_map: true, unlink_file: false)
           end
         end
-        fds_to_close.each { |fd| LibC.close(fd) }
+        fds_to_close.each { |fd| close_fd(fd) }
         return nil
       end
 
@@ -1668,7 +1687,7 @@ module ObjectStore
         end
       end
 
-      fds_to_close.each { |fd| LibC.close(fd) } unless fds_to_close.empty?
+      fds_to_close.each { |fd| close_fd(fd) } unless fds_to_close.empty?
       buf
     end
 
@@ -1813,7 +1832,7 @@ module ObjectStore
         end
       end
 
-      fds_to_close.each { |fd| LibC.close(fd) }
+      fds_to_close.each { |fd| close_fd(fd) }
 
       if stale
         File.delete?(tmp)

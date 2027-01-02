@@ -639,6 +639,7 @@ module ObjectStore
     def get_if_exists(path : String) : Bytes?
       full = resolve(path)
       run_io do
+        next nil unless File.file?(full)
         begin
           read_full_unlocked(path, full)
         rescue NotFoundError | File::NotFoundError
